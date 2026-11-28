@@ -166,6 +166,14 @@ export class SimServer {
   fileKeys(): string[] {
     return [...this.rows.keys()];
   }
+
+  /** Every current row's billed tokens, summed over all files: what the dashboard's total shows. */
+  totalTokens(): number {
+    const channels = ['input', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h', 'output'];
+    return this.fileKeys()
+      .flatMap((k) => this.rowsOf(k))
+      .reduce((n, b) => n + channels.reduce((m, c) => m + Number(b[c] ?? 0), 0), 0);
+  }
 }
 
 export interface Recorded {

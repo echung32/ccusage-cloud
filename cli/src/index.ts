@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, type Config } from './config';
 import { tryLock } from './ledger-lock';
 import { ledgerPath } from './usage/ledger';
+import type { Source } from './usage/types';
 
 const HELP = `ccusage-cloud - sync local Claude Code and Codex usage to a ccusage-cloud server
 
@@ -20,6 +21,7 @@ Options:
   --token <token>     Device token (login)
   --code <code>       One-time enroll code (enroll)
   --rescan            Rebuild the local ledger from the logs and re-upload all usage (sync)
+  --source <source>   Only read and upload claude or codex usage (sync, status)
   --redact-projects   Replace project paths with opaque hashes
   -h, --help          Show this help
 
@@ -29,6 +31,22 @@ Examples:
   ccusage-cloud status`;
 
 const BUSY = 'Skipped: another sync is running.';
+
+const SOURCES: readonly Source[] = ['claude', 'codex'];
+
+/**
+ * `--source` (R44): an older CLI took it to limit collection and upload to one source, and a
+ * scheduled command may still pass it. Omitted means both; anything but claude or codex is an
+ * error, so a device never uploads more than its command asked for.
+ */
+function parseSources(value: string | undefined): readonly Source[] | Error {
+  if (value === undefined) return SOURCES;
+  if ((SOURCES as readonly string[]).includes(value)) return [value as Source];
+  return new Error(
+    `Unsupported --source "${value}": this version reads only claude or codex usage. ` +
+      'Use --source claude, --source codex, or omit --source for both.',
+  );
+}
 
 function loggedIn(redactFlag: boolean | undefined): Config | null {
   const cfg = loadConfig();
@@ -49,9 +67,9 @@ export async function run(argv: string[]): Promise<number> {
         rescan: { type: 'boolean' },
         'redact-projects': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
-        // Retired with ccusage; still accepted so old enroll scripts and cron lines keep working.
-        'ccusage-bin': { type: 'string' },
         source: { type: 'string' },
+        // Retired with ccusage; still accepted (and ignored) so old enroll scripts and cron lines keep working.
+        'ccusage-bin': { type: 'string' },
         full: { type: 'boolean' },
       },
     }));
@@ -106,7 +124,13 @@ export async function run(argv: string[]): Promise<number> {
     return 0;
   }
 
+  const sources = parseSources(values.source);
+
   if (cmd === 'sync') {
+    if (sources instanceof Error) {
+      console.error(sources.message);
+      return 1;
+    }
     const cfg = loggedIn(values['redact-projects']);
     if (!cfg) {
       console.error('Not logged in. Run `ccusage-cloud login --server <url> --token <token>`.');
@@ -119,7 +143,10 @@ export async function run(argv: string[]): Promise<number> {
     }
     const { syncUsage } = await import('./sync');
     try {
-      const { uploaded, chunks, filesRead, rejected } = await syncUsage(cfg, { rescan: values.rescan ?? false });
+      const { uploaded, chunks, filesRead, rejected } = await syncUsage(cfg, {
+        rescan: values.rescan ?? false,
+        sources,
+      });
       console.log(`Read ${filesRead} log file(s); uploaded ${uploaded} bucket(s) in ${chunks} request(s).`);
       if (rejected > 0) console.log(`${rejected} file(s) were superseded by a newer sync; they'll be re-sent next time.`);
     } catch (err) {
@@ -132,6 +159,10 @@ export async function run(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'status') {
+    if (sources instanceof Error) {
+      console.error(sources.message);
+      return 1;
+    }
     const cfg = loggedIn(values['redact-projects']);
     if (!cfg) {
       console.error('Not logged in.');
@@ -145,7 +176,7 @@ export async function run(argv: string[]): Promise<number> {
     const { usageStatus } = await import('./sync');
     let s;
     try {
-      s = usageStatus(cfg);
+      s = usageStatus(cfg, { sources });
     } catch (err) {
       console.error(`Status failed: ${(err as Error).message}`);
       return 1;

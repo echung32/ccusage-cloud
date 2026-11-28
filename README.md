@@ -78,7 +78,7 @@ Saves `serverUrl`, `token`, and (optionally) `redactProjects: true` to `~/.confi
 ### `sync` — push usage to the Worker
 
 ```sh
-ccusage-cloud sync [--rescan] [--redact-projects]
+ccusage-cloud sync [--rescan] [--source claude|codex] [--redact-projects]
 ```
 
 Reads the local session logs of both supported tools:
@@ -93,9 +93,10 @@ Each sync reads only what was appended since the last one, tracked in a local le
 | Flag | Description |
 |---|---|
 | `--rescan` | Discard the ledger and rebuild it from the local logs, re-uploading all usage. Already-uploaded buckets are overwritten with the same or corrected values; usage whose log files were deleted locally stays on the server untouched |
+| `--source claude\|codex` | Read and upload only that tool's usage (also on `status`). Without it, both are synced. Any other value (an earlier CLI accepted more) exits with an error before anything is uploaded |
 | `--redact-projects` | Override the persisted setting for this run (SHA-256 project paths) |
 
-The flags of the earlier ccusage-based CLI (`--ccusage-bin`, `--source`, `--full`) are still accepted, so old enroll scripts and cron lines keep working, but they are ignored.
+The other flags of the earlier ccusage-based CLI (`--ccusage-bin`, `--full`) are still accepted, so old enroll scripts and cron lines keep working, but they are ignored.
 
 ---
 

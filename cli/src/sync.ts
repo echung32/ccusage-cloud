@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import type { Config } from './config';
 import { fileKeyOf, hashUploaded, Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
-import type { UsageBucket } from './usage/types';
+import type { Source, UsageBucket } from './usage/types';
 
 export interface SyncOpts {
   fetchFn?: typeof fetch;
@@ -14,6 +14,11 @@ export interface SyncOpts {
   retries?: number;
   /** Re-read every file whole and re-upload it as a complete set, empty files included (R27). */
   rescan?: boolean;
+  /**
+   * `--source` (R44): only these sources' files are read, and only their pending usage is sent,
+   * including usage an earlier unrestricted scan left in the ledger. Default: both.
+   */
+  sources?: readonly Source[];
   scan?: Partial<ScanOptions>;
   /** Clock for the run's rev, in ms; defaults to Date.now. */
   now?: () => number;
@@ -293,8 +298,10 @@ function saveLastSyncAt(ledgerFile: string, at: number): void {
   chmodSync(path, 0o600);
 }
 
-function scanOptions(cfg: Config, opts: Pick<SyncOpts, 'scan'>): ScanOptions {
-  return { redact: cfg.redactProjects ?? false, log: (m) => console.warn(m), ...opts.scan };
+function scanOptions(cfg: Config, opts: Pick<SyncOpts, 'scan' | 'sources'>): ScanOptions {
+  const scan: ScanOptions = { redact: cfg.redactProjects ?? false, log: (m) => console.warn(m), ...opts.scan };
+  if (opts.sources) scan.sources = opts.sources;
+  return scan;
 }
 
 /**
@@ -313,6 +320,7 @@ function scanOptions(cfg: Config, opts: Pick<SyncOpts, 'scan'>): ScanOptions {
  *    dirty for the next sync. A fully accepted file is marked clean in the cache, and the ledger is
  *    saved after each request.
  * - `rescan` re-reads every file whole and re-uploads all of them, empty files included.
+ * - `sources` limits the scan and the uploads to those sources (R44).
  */
 export async function syncUsage(
   cfg: Config,
@@ -346,7 +354,8 @@ export async function syncUsage(
   if (opts.rescan) ledger.markPending(ledger.fileIds().map(fileKeyOf));
   // Only now: a file is compacted only once this run's server state confirms it (R32).
   ledger.compactCold(scan.now ?? Date.now());
-  const dirty = ledger.dirtyFiles();
+  const sources = new Set<Source>(opts.sources ?? ['claude', 'codex']);
+  const dirty = ledger.dirtyFiles().filter((f) => sources.has(f.source));
   ledger.markPending(dirty.map((f) => f.fileKey));
   ledger.save(path);
 
@@ -390,7 +399,7 @@ export async function syncUsage(
  */
 export function usageStatus(
   cfg: Config,
-  opts: Pick<SyncOpts, 'ledgerPath' | 'scan'> = {},
+  opts: Pick<SyncOpts, 'ledgerPath' | 'scan' | 'sources'> = {},
 ): { files: number; buckets: number; dirtyFiles: number; lastSyncAt: number | null } {
   const path = opts.ledgerPath ?? defaultLedgerPath();
   const ledger = Ledger.load(path);

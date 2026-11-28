@@ -14,6 +14,7 @@ import {
 } from '../src/sync';
 import type { UsageBucket } from '../src/usage/types';
 import { COLD_MS, Ledger } from '../src/usage/ledger';
+import { scanAll } from '../src/usage/scan';
 import type { DirtyFile } from '../src/usage/ledger';
 import {
   canonical,
@@ -105,6 +106,28 @@ describe('syncUsage', () => {
     expect(second).toEqual({ uploaded: 0, chunks: 0, filesRead: 0, rejected: 0 });
     expect(rec.urls).toEqual([STATE_URL, USAGE_URL, STATE_URL]);
     expect(rec.bodies).toHaveLength(1);
+  });
+
+  it('C2 (R44): sources restrict discovery and the uploads, including usage already pending', async () => {
+    writeFiles(1, 2); // 13 + 15 tokens
+    writeCodexFile(home, { turns: 2 }); // 220 tokens
+    // Codex usage an earlier, unrestricted scan (a status run, say) left pending in the ledger.
+    const pending = new Ledger();
+    scanAll(pending, { env: logEnv(home), home, redact: false });
+    pending.save(ledgerPath);
+    const rec = recordingFetch();
+    await syncUsage(cfg, opts(rec.fetchFn, { sources: ['claude'] }));
+    expect(rec.bodies.flatMap((b) => b.files.map((f) => f.source))).toEqual(['claude']);
+    expect(rec.server.totalTokens()).toBe(28);
+    await syncUsage(cfg, opts(rec.fetchFn, { sources: ['claude'] }));
+    expect(rec.server.totalTokens()).toBe(28);
+
+    const fresh = join(home, 'fresh', 'ledger.json');
+    const codexOnly = recordingFetch();
+    await syncUsage(cfg, { ...opts(codexOnly.fetchFn, { sources: ['codex'] }), ledgerPath: fresh });
+    expect(codexOnly.bodies.flatMap((b) => b.files.map((f) => f.source))).toEqual(['codex']);
+    expect(codexOnly.server.totalTokens()).toBe(220);
+    expect(Ledger.load(fresh).fileIds().every((id) => id.startsWith('codex:'))).toBe(true);
   });
 
   it('chunks', async () => {

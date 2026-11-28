@@ -20,6 +20,8 @@ export interface ScanOptions {
   env?: NodeJS.ProcessEnv;
   home?: string;
   redact: boolean;
+  /** The sources to read (`--source`, R44); the other source's logs are not even listed. Default: both. */
+  sources?: readonly Source[];
   /** Omitted: use `zlib.zstdDecompressSync` when this Node has it. null: treat zstd as unsupported. */
   zstd?: ZstdFn | null;
   log?: (msg: string) => void;
@@ -288,6 +290,7 @@ function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass:
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
  * - Acknowledged files unchanged for 7 days are compacted.
  * - `dropGone: false` and `compact: false` turn those two off.
+ * - `sources` limits all of it, except compaction, to the given sources' files.
  */
 export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   const result: ScanResult = { filesRead: 0, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 };
@@ -297,12 +300,17 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-uploading usage.');
   // First, so the keys it retires are settled by this scan's re-derive.
   ledger.expireTombstones(now);
+  const sources = new Set<Source>(opts.sources ?? ['claude', 'codex']);
   const listFailed: string[] = [];
   const targets: Target[] = [
-    ...listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl'], listFailed).map(
-      (path): Target => ({ source: 'claude', fileId: path, path }),
-    ),
-    ...codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null),
+    ...(sources.has('claude')
+      ? listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl'], listFailed).map(
+          (path): Target => ({ source: 'claude', fileId: path, path }),
+        )
+      : []),
+    ...(sources.has('codex')
+      ? codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null)
+      : []),
   ];
   for (const t of [...targets].sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
     ledger.discover(t.fileId, t.source, t.path);
@@ -317,7 +325,8 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  rederive(ledger, targets, listFailed, pass);
+  // Without Claude in this scan, a pending re-derive waits for one that reads it.
+  if (sources.has('claude')) rederive(ledger, targets, listFailed, pass);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,
@@ -325,6 +334,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   if (opts.dropGone !== false) {
     const present = new Set(targets.map((t) => t.fileId));
     for (const fileId of ledger.fileIds()) {
+      if (!sources.has(ledger.file(fileId)!.source)) continue;
       if (present.has(fileId) || (ledger.isDirty(fileId) && ledger.file(fileId)!.buckets !== null)) continue;
       if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
     }

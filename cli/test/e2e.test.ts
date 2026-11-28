@@ -43,6 +43,29 @@ describe('CLI sync end to end', () => {
     expect(log.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/3 bucket/);
   });
 
+  it('C2 (R44): sync --source claude uploads only Claude usage', async () => {
+    writeClaudeFile(home, 'a', { hours: 2 });
+    writeCodexFile(home, { turns: 2 });
+    const rec = recordingFetch();
+    vi.stubGlobal('fetch', rec.fetchFn);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await run(['sync', '--source', 'claude', '--full'])).toBe(0);
+    expect(rec.bodies.flatMap((b) => b.files.map((f) => f.source))).toEqual(['claude']);
+    expect(rec.server.totalTokens()).toBe(28);
+  });
+
+  it('C2 (R44): an unsupported --source exits 1 before anything is sent', async () => {
+    writeClaudeFile(home, 'a', { hours: 2 });
+    const fetchFn = vi.fn();
+    vi.stubGlobal('fetch', fetchFn);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await run(['sync', '--source', 'gemini'])).toBe(1);
+    expect(await run(['status', '--source', 'all'])).toBe(1);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(err.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/--source "gemini".*claude.*codex/);
+  });
+
   it('accepts the retired --ccusage-bin flag', async () => {
     const rec = recordingFetch();
     vi.stubGlobal('fetch', rec.fetchFn);
