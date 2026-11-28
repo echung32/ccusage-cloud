@@ -450,6 +450,36 @@ describe('Ledger', () => {
     expect(back.useRedactMode(true)).toBe(true); // the mode was persisted
   });
 
+  it('I1: an OpenCode fork cutoff persists, live and compacted', () => {
+    const l = new Ledger();
+    l.useRedactMode(false);
+    const fork = { boundary: '{"type":"through","messageID":"msg_p1"}', cutoff: 1 };
+    const read = (id: string, mtimeMs: number) =>
+      l.replaceFile(id, {
+        source: 'opencode',
+        path: '/o/opencode.db',
+        records: [rec({ source: 'opencode', sessionId: id, tokens: { output: 3 } })],
+        cursor: { ...CURSOR, mtimeMs },
+        opencodeFork: fork,
+      });
+    read('opencode:ses_live', Number.MAX_SAFE_INTEGER);
+    read('opencode:ses_cold', 0);
+    read('opencode:ses_cold_pending', 0);
+    l.markClean([fileKeyOf('opencode:ses_live'), fileKeyOf('opencode:ses_cold'), fileKeyOf('opencode:ses_cold_pending')]);
+    expect(l.compactCold(COLD_MS)).toBe(2);
+    l.markPending([fileKeyOf('opencode:ses_cold_pending')]);
+    for (const id of ['opencode:ses_live', 'opencode:ses_cold', 'opencode:ses_cold_pending']) {
+      expect(l.file(id)!.opencodeFork).toEqual(fork);
+    }
+    const path = join(dir, 'fork.json');
+    l.save(path);
+    const back = Ledger.load(path);
+    for (const id of l.fileIds()) expect(back.file(id)).toEqual(l.file(id));
+    // A read without one clears it.
+    back.replaceFile('opencode:ses_live', { source: 'opencode', path: '/o/opencode.db', records: [], cursor: CURSOR });
+    expect(back.file('opencode:ses_live')!.opencodeFork).toBeUndefined();
+  });
+
   it('pending keeps a file dirty until markClean, across reads and save/load (R27)', () => {
     const l = new Ledger();
     l.useRedactMode(false);
@@ -536,6 +566,11 @@ describe('Ledger', () => {
       ['R46: retired keys that are not whole hashes', ledger(good, { retired: { '/p/r.jsonl': 'AAAA' } })],
       ['R46: empty retired keys', ledger(good, { retired: { '/p/r.jsonl': '' } })],
       ['R46: a retired id that is also a live file', ledger(good, { retired: { '/p/a.jsonl': 'AAAAAAAAAAA=' } })],
+      ['I1: a fork cutoff on a claude entry', ledger({ ...good, opencodeFork: ['b', 1] })],
+      ['I1: a malformed fork cutoff', ledger({ ...good, source: 'opencode', buckets: {}, opencodeFork: ['b', 1.5] })],
+      ['I1: a fork cutoff without its boundary', ledger({ ...good, source: 'opencode', buckets: {}, opencodeFork: [1] })],
+      ['I1: a compact fork cutoff on a claude entry', ledger([...compact, 0, ['b', 1]])],
+      ['I1: a compact fork cutoff with a bad pending flag', ledger(['opencode', ...compact.slice(1), 2, ['b', 1]])],
       ['R46: retired keys under an unknown redaction mode', JSON.stringify({ version: 1, redact: null, nextSeq: 0, dirs: [], files: {}, tombstones: {}, retired: { '/p/r.jsonl': 'AAAAAAAAAAA=' } })],
     ];
     it.each([
@@ -545,6 +580,8 @@ describe('Ledger', () => {
       ['a live pi entry', ledger(piGood)],
       ['a live pi entry that owns keys', ledger({ ...piGood, ownedKeys: 'AAAAAAAAAAA=' })],
       ['a live opencode entry', ledger({ ...piGood, source: 'opencode', buckets: { [key.replace('claude', 'opencode')]: [0, 0, 0, 0, 1, 0, 1] } })],
+      ['I1: a live opencode entry with a fork cutoff', ledger({ ...good, source: 'opencode', buckets: {}, opencodeFork: ['b', 1] })],
+      ['I1: a compact opencode entry with a fork cutoff', ledger(['opencode', ...compact.slice(1), 1, ['b', 1]])],
     ])('control: %s loads', (_name, text) => {
       const path = join(dir, 'ledger.json');
       writeFileSync(path, text);

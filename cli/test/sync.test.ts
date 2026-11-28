@@ -20,11 +20,15 @@ import type { SqliteModule } from '../src/usage/opencode';
 import {
   addOpenCodeReply,
   createOldDb,
+  createV2Db,
   deleteOpenCodeSession,
+  insertV2Message,
   interceptSqlite,
   oldAssistant,
   openWritable,
+  v2Assistant,
   writeOpenCodeDb,
+  type V2Message,
 } from './opencode-fixture';
 import {
   canonical,
@@ -899,6 +903,76 @@ describe('syncUsage', () => {
       expect(rec.server.totalTokens()).toBe(33);
       expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
       expect(rec.server.totalTokens()).toBe(33);
+    });
+
+    describe('I1: a fork whose parent is deleted', () => {
+      const at = Date.parse('2026-10-08T11:05:00.000Z');
+      const row = (sessionId: string, id: string, seq: number): V2Message => ({
+        id,
+        sessionId,
+        type: 'assistant',
+        seq,
+        timeCreated: at + seq,
+        timeUpdated: at + seq,
+        data: v2Assistant({ created: at + seq, tokens: { input: 1, output: 10 } }),
+      });
+      /** ses_p has one reply; ses_f copied it (seq 1) through msg_p1 and added one of its own (seq 2). */
+      const writeForked = () => {
+        const dir = join(home, '.local', 'share', 'opencode');
+        mkdirSync(dir, { recursive: true });
+        const db = join(dir, 'opencode.db');
+        createV2Db(
+          db,
+          [
+            { id: 'ses_p', directory: '/w/p', timeUpdated: at },
+            {
+              id: 'ses_f',
+              directory: '/w/f',
+              timeUpdated: at,
+              forkSessionId: 'ses_p',
+              forkBoundary: JSON.stringify({ type: 'through', messageID: 'msg_p1' }),
+            },
+          ],
+          [row('ses_p', 'msg_p1', 1), row('ses_f', 'msg_f1', 1), row('ses_f', 'msg_f2', 2)],
+        );
+        return db;
+      };
+
+      it('keeps the cutoff it resolved, so the copied reply is never counted twice', async () => {
+        const db = writeForked();
+        const rec = recordingFetch();
+        await syncUsage(cfg, opts(rec.fetchFn));
+        expect(rec.server.totalTokens()).toBe(22);
+        deleteOpenCodeSession(db, 'ses_p');
+        await syncUsage(cfg, opts(rec.fetchFn));
+        expect(opencodeIds()).toEqual(['opencode:ses_f']);
+        expect(rec.server.totalTokens()).toBe(22);
+        expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+        expect(rec.server.totalTokens()).toBe(22);
+        // A new reply in the fork is read with the stored cutoff: only it is added.
+        const w = openWritable(db);
+        insertV2Message(w, row('ses_f', 'msg_f3', 3));
+        w.close();
+        expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ filesRead: 1 });
+        expect(rec.server.totalTokens()).toBe(33);
+        expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+        expect(rec.server.totalTokens()).toBe(33);
+      });
+
+      it('keeps it through compaction and --rescan', async () => {
+        const db = writeForked();
+        const rec = recordingFetch();
+        const cold = { now: at + 30 * 24 * 3_600_000 };
+        await syncUsage(cfg, withScan(rec.fetchFn, cold));
+        await syncUsage(cfg, withScan(rec.fetchFn, cold));
+        expect(Ledger.load(ledgerPath).file('opencode:ses_f')!.buckets).toBeNull();
+        deleteOpenCodeSession(db, 'ses_p');
+        await syncUsage(cfg, withScan(rec.fetchFn, cold, { rescan: true }));
+        expect(opencodeIds()).toEqual(['opencode:ses_f']);
+        expect(rec.server.totalTokens()).toBe(22);
+        expect(await syncUsage(cfg, withScan(rec.fetchFn, cold))).toMatchObject({ uploaded: 0, filesRead: 0 });
+        expect(rec.server.totalTokens()).toBe(22);
+      });
     });
 
     it('Review Focus 1: a corrupt database is skipped with one log line; its entries stay and Claude still syncs', async () => {

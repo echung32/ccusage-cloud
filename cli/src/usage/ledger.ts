@@ -4,6 +4,7 @@ import { configDir } from '../config.js';
 import { redactPath } from '../redact.js';
 import type { CodexState } from './codex.js';
 import type { FileCursor } from './files.js';
+import type { OpenCodeFork } from './opencode.js';
 import {
   billedOf,
   bucketKey,
@@ -47,6 +48,8 @@ export interface ReadInput {
   records: UsageRecord[];
   cursor: FileCursor;
   codexState?: CodexState;
+  /** An OpenCode fork's cutoff, kept on the entry (I1). */
+  opencodeFork?: OpenCodeFork;
 }
 
 export function ledgerPath(): string {
@@ -302,6 +305,7 @@ export class Ledger {
       needsFullRead: false,
     };
     if (read.codexState) next.codexState = read.codexState;
+    if (read.opencodeFork) next.opencodeFork = read.opencodeFork;
     if (entry?.preferPath === read.path) next.preferPath = read.path;
     if (entry?.pending) next.pending = true;
     if (!entry) this.byFileKey.set(fileKeyOf(fileId), fileId);

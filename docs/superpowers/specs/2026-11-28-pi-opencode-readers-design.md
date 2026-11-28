@@ -147,8 +147,11 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
   ccusage's semantics (`rust/adapters/opencode/src/loader/forks.rs`): copies get new message ids
   and keep their seq; `fork_boundary` is JSON `{type, messageID}`; look up that message's seq in
   the parent (`fork_session_id`); `through` → cutoff = that seq, `before` → cutoff = the parent's
-  max seq below it; fork rows with `seq <= cutoff` are skipped. An unresolvable boundary (parent
-  or message gone) means no cutoff. Child (subagent) sessions are real usage and are counted.
+  max seq below it; fork rows with `seq <= cutoff` are skipped. The ledger entry keeps the last
+  resolved `{boundary, cutoff}` (through compaction too): once the same boundary stops resolving
+  (parent or message deleted, its server rows kept) the stored cutoff is used for the signature
+  and the rows, so the copies are never counted twice; a new boundary that resolves replaces it.
+  A boundary never resolved means no cutoff (final review I1). Child (subagent) sessions are real usage and are counted.
 - **Session id / legacy:** the `ses_…` id; `legacyIdsFor('opencode', …)` returns `[sessionId]`.
 - **Gone sessions:** a session absent from a database that was read successfully is treated like
   a gone file (`dropFile`, tombstoned); if the database itself can't be read, nothing is dropped.

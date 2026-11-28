@@ -97,7 +97,13 @@ describe('openOpenCodeDb (v2)', () => {
     rmSync(dbPath);
     createV2Db(dbPath, [{ id: 'ses_e', directory: '/w/e', timeUpdated: T0 + 99 }], [msg('ses_e', 'u', 1, 'user', {})]);
     expect(sessions()).toEqual([
-      { id: 'ses_e', cwd: '/w/e', signature: { size: 0, mtimeMs: T0 + 99, offset: 0, head: expect.stringMatching(/^[0-9a-f]{16}$/) } },
+      {
+        id: 'ses_e',
+        cwd: '/w/e',
+        signature: { size: 0, mtimeMs: T0 + 99, offset: 0, head: expect.stringMatching(/^[0-9a-f]{16}$/) },
+        cutoff: null,
+        fork: null,
+      },
     ]);
   });
 
@@ -183,6 +189,50 @@ describe('forks', () => {
       [...parent, ...forkRows],
     );
     expect(seqs()).toEqual([3, 7, 12]);
+  });
+
+  describe('I1: a known cutoff', () => {
+    const through = (messageID: string) => JSON.stringify({ type: 'through', messageID });
+    const withParent = (boundary: string) =>
+      createV2Db(dbPath, [{ id: 'ses_p', directory: '/w/p', timeUpdated: T0 }, fork(boundary)], [...parent, ...forkRows]);
+    const fork_ = (known?: Map<string, { boundary: string; cutoff: number }>) =>
+      withDb((db) => db.sessions(known)).find((s) => s.id === 'ses_f')!;
+
+    it('reports the fork it resolved, and the sessions without one have none', () => {
+      withParent(through('p7'));
+      expect(fork_()).toMatchObject({ cutoff: 7, fork: { boundary: through('p7'), cutoff: 7 } });
+      expect(withDb((db) => db.sessions()).find((s) => s.id === 'ses_p')).toMatchObject({ cutoff: null, fork: null });
+    });
+
+    it('uses the known cutoff for the same boundary once it is unresolvable', () => {
+      withParent(through('p7'));
+      const resolved = fork_();
+      const db = openWritable(dbPath);
+      db.prepare('DELETE FROM session_message WHERE session_id = ?').run('ses_p');
+      db.prepare('DELETE FROM session_v2 WHERE id = ?').run('ses_p');
+      db.close();
+      expect(fork_()).toMatchObject({ cutoff: null, fork: null });
+      const known = new Map([['ses_f', resolved.fork!]]);
+      const s = fork_(known);
+      expect(s).toEqual(resolved);
+      expect(withDb((d) => d.records('ses_f', s.cutoff)).map((r) => r.timestampMs - T0)).toEqual([12]);
+      // A known cutoff for another boundary doesn't apply.
+      expect(fork_(new Map([['ses_f', { boundary: through('p9'), cutoff: 9 }]]))).toMatchObject({ cutoff: null, fork: null });
+    });
+
+    it('a new boundary that resolves replaces the known one', () => {
+      withParent(through('p9'));
+      expect(fork_(new Map([['ses_f', { boundary: through('p7'), cutoff: 7 }]]))).toMatchObject({
+        cutoff: 9,
+        fork: { boundary: through('p9'), cutoff: 9 },
+      });
+    });
+
+    it('records applies the cutoff it is given', () => {
+      withParent(through('p7'));
+      expect(withDb((db) => db.records('ses_f', null)).map((r) => r.timestampMs - T0)).toEqual([3, 7, 12]);
+      expect(withDb((db) => db.records('ses_f', 3)).map((r) => r.timestampMs - T0)).toEqual([7, 12]);
+    });
   });
 
   it('includes the cutoff in the signature', () => {

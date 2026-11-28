@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { basename, dirname, join } from 'node:path';
 import { isCodexState, type CodexState } from './codex.js';
 import type { FileCursor } from './files.js';
+import type { OpenCodeFork } from './opencode.js';
 import { isObject } from './parse-helpers.js';
 import { ALL_SOURCES, DEDUPED_SOURCES, ZERO_TOTALS, type Source, type TokenTotals, type UsageBucket } from './types.js';
 
@@ -44,6 +45,11 @@ export interface FileEntry {
   needsFullRead: boolean;
   /** The copy of a Codex rollout kept after a rejected switch; read while it exists. */
   preferPath?: string;
+  /**
+   * An OpenCode fork's last resolved cutoff for its boundary, kept through compaction: once the
+   * parent is deleted the boundary no longer resolves, and the fork keeps skipping its copies.
+   */
+  opencodeFork?: OpenCodeFork;
   /**
    * Set before an upload starts (or by `--rescan`) and cleared by the final acknowledgement, so a
    * file stays dirty even if it later hashes to its acknowledged set (R27).
@@ -121,7 +127,7 @@ function isOwnedKeys(value: unknown): value is string {
  * - `path` is 0 when it equals the file id, otherwise [index into `dirs`, basename].
  * - A live entry is an object; a compacted one is the tuple
  *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead, preferPath|null],
- *   with a trailing 1 when pending.
+ *   with a trailing 1 when pending. With an OpenCode fork cutoff it ends [pending 0|1, [boundary, cutoff]].
  * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq].
  * - `retired` (omitted when empty) maps a deleted file's id to its retired keys (R46).
  * - `rederive` (omitted when false) is 1 while an ownership re-derive is pending (R47).
@@ -141,9 +147,11 @@ interface DiskLive {
   needsFullRead?: 1;
   preferPath?: DiskPath;
   pending?: 1;
+  opencodeFork?: DiskFork;
 }
+type DiskFork = [string, number];
 type DiskCompactBase = [Source, DiskPath, number, number, number, number, string, string, number, string, 0 | 1, DiskPath | null];
-type DiskCompact = DiskCompactBase | [...DiskCompactBase, 1];
+type DiskCompact = DiskCompactBase | [...DiskCompactBase, 1] | [...DiskCompactBase, 0 | 1, DiskFork];
 interface DiskLedger {
   version: typeof LEDGER_VERSION;
   redact: boolean | null;
@@ -176,7 +184,8 @@ function toDisk(state: LedgerState): DiskLedger {
     if (f.buckets === null) {
       const prefer = f.preferPath === undefined ? null : diskPath(id, f.preferPath);
       const tuple: DiskCompactBase = [f.source, path, f.seq, size, mtimeMs, offset, head, f.ackedHash, f.billed, f.ownedKeys, f.needsFullRead ? 1 : 0, prefer];
-      files[id] = f.pending ? [...tuple, 1] : tuple;
+      if (f.opencodeFork) files[id] = [...tuple, f.pending ? 1 : 0, [f.opencodeFork.boundary, f.opencodeFork.cutoff]];
+      else files[id] = f.pending ? [...tuple, 1] : tuple;
       continue;
     }
     const live: DiskLive = {
@@ -194,6 +203,7 @@ function toDisk(state: LedgerState): DiskLedger {
     if (f.needsFullRead) live.needsFullRead = 1;
     if (f.preferPath !== undefined) live.preferPath = diskPath(id, f.preferPath);
     if (f.pending) live.pending = 1;
+    if (f.opencodeFork) live.opencodeFork = [f.opencodeFork.boundary, f.opencodeFork.cutoff];
     files[id] = live;
   }
   const tombstones: Record<string, [number, string, string, number]> = {};
@@ -225,6 +235,13 @@ function bucketsFrom(value: unknown, source: Source): Record<string, FileBucket>
   return buckets;
 }
 
+function forkFrom(value: unknown): OpenCodeFork {
+  if (!Array.isArray(value) || value.length !== 2) invalid();
+  const [boundary, cutoff] = value as unknown[];
+  if (typeof boundary !== 'string' || !Number.isSafeInteger(cutoff)) invalid();
+  return { boundary, cutoff: cutoff as number };
+}
+
 function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
   const pathFrom = (p: unknown): string => {
     if (p === 0) return id;
@@ -235,8 +252,9 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
   };
   let entry: FileEntry;
   if (Array.isArray(f)) {
-    if (f.length !== 12 && !(f.length === 13 && f[12] === 1)) invalid();
-    const [source, path, seq, size, mtimeMs, offset, head, acked, billed, ownedKeys, full, prefer, pending] = f as unknown[];
+    const forked = f.length === 14 && (f[12] === 0 || f[12] === 1);
+    if (f.length !== 12 && !(f.length === 13 && f[12] === 1) && !forked) invalid();
+    const [source, path, seq, size, mtimeMs, offset, head, acked, billed, ownedKeys, full, prefer, pending, fork] = f as unknown[];
     if (!SOURCES.includes(source) || !isCount(seq) || !isCount(billed) || (full !== 0 && full !== 1)) invalid();
     if (typeof acked !== 'string' || !HEX16.test(acked) || !isOwnedKeys(ownedKeys)) invalid();
     entry = {
@@ -252,6 +270,7 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
     };
     if (prefer !== null) entry.preferPath = pathFrom(prefer);
     if (pending === 1) entry.pending = true;
+    if (forked) entry.opencodeFork = forkFrom(fork);
   } else {
     if (!isObject(f) || !SOURCES.includes(f['source']) || !isCount(f['seq'])) invalid();
     const source = f['source'] as Source;
@@ -282,9 +301,11 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
       if (source !== 'codex' || !isCodexState(f['codexState'])) invalid();
       entry.codexState = f['codexState'];
     }
+    if (f['opencodeFork'] !== undefined) entry.opencodeFork = forkFrom(f['opencodeFork']);
   }
   if (entry.ownedKeys && !DEDUPED_SOURCES.has(entry.source)) invalid();
   if (entry.preferPath !== undefined && entry.source !== 'codex') invalid();
+  if (entry.opencodeFork !== undefined && entry.source !== 'opencode') invalid();
   return entry;
 }
 

@@ -37,10 +37,20 @@ export function loadSqlite(): SqliteModule | null {
   }
 }
 
+/** A fork's boundary (its raw `fork_boundary`) and the cutoff it resolved to. */
+export interface OpenCodeFork {
+  boundary: string;
+  cutoff: number;
+}
+
 export interface OpenCodeSession {
   id: string;
   cwd: string;
   signature: FileCursor;
+  /** The fork cutoff this session's rows are read with (in the signature too); null: none. */
+  cutoff: number | null;
+  /** Where `cutoff` came from, to keep for when the boundary stops resolving; null without one. */
+  fork: OpenCodeFork | null;
 }
 
 /**
@@ -49,8 +59,14 @@ export interface OpenCodeSession {
  * like a deleted session, shows up only in the next one.
  */
 export interface OpenCodeDb {
-  sessions(): OpenCodeSession[];
-  records(sessionId: string): UsageRecord[];
+  /**
+   * Every session. A fork whose boundary resolves gets that cutoff. One whose boundary no longer
+   * resolves (its parent or boundary message deleted) gets the `known` cutoff of that session when
+   * it was resolved for the same boundary, else none.
+   */
+  sessions(known?: ReadonlyMap<string, OpenCodeFork>): OpenCodeSession[];
+  /** A session's records, skipping rows at or below `cutoff`; omitted, the cutoff `sessions()` resolves. */
+  records(sessionId: string, cutoff?: number | null): UsageRecord[];
   /** Ends the read transaction and closes the connection. */
   close(): void;
 }
@@ -182,21 +198,32 @@ function openV2(db: SqliteDb): Omit<OpenCodeDb, 'close'> {
     return null;
   };
 
+  /** The resolved fork, else the known one for the same boundary, else none. */
+  const forkOf = (s: Row, known: OpenCodeFork | undefined): OpenCodeFork | null => {
+    const boundary = str(s['fork_boundary']);
+    if (boundary === null) return null;
+    const cutoff = cutoffOf(s);
+    if (cutoff !== null) return { boundary, cutoff };
+    return known?.boundary === boundary ? known : null;
+  };
+
   return {
-    sessions() {
+    sessions(known) {
       return rows(listSessions).flatMap((s) => {
         const id = str(s['id']);
         if (id === null) return [];
-        const cutoff = cutoffOf(s);
+        const fork = forkOf(s, known?.get(id));
+        const cutoff = fork?.cutoff ?? null;
         const st = (cutoff === null ? rows(statsAll, id) : rows(statsAfter, id, cutoff))[0] ?? {};
         const mtimeMs = Math.max(num(s['time_updated']) ?? 0, num(st['t']) ?? 0);
-        return [{ id, cwd: str(s['directory']) ?? '', signature: signature(num(st['n']) ?? 0, mtimeMs, num(st['s']), cutoff) }];
+        const sig = signature(num(st['n']) ?? 0, mtimeMs, num(st['s']), cutoff);
+        return [{ id, cwd: str(s['directory']) ?? '', signature: sig, cutoff, fork }];
       });
     },
-    records(sessionId) {
+    records(sessionId, given) {
       const s = rows(getSession, sessionId)[0];
       if (!s) return [];
-      const cutoff = cutoffOf(s);
+      const cutoff = given === undefined ? cutoffOf(s) : given;
       const cwd = str(s['directory']) ?? '';
       const found = cutoff === null ? rows(dataAll, sessionId) : rows(dataAfter, sessionId, cutoff);
       return found.flatMap((r) => {
@@ -249,7 +276,7 @@ function openOld(db: SqliteDb, tables: Set<string>): Omit<OpenCodeDb, 'close'> {
         const s = stats.get(id) ?? {};
         // No seq in this layout: every message counts, with no fork cutoff.
         const sig = signature(num(s['n']) ?? 0, num(s['t']) ?? 0, null, null, num(s['len']) ?? 0);
-        return { id, cwd: dirs.get(id) ?? '', signature: sig };
+        return { id, cwd: dirs.get(id) ?? '', signature: sig, cutoff: null, fork: null };
       });
     },
     records(sessionId) {

@@ -16,7 +16,14 @@ import {
   type ZstdFn,
 } from './files.js';
 import type { Ledger } from './ledger.js';
-import { loadSqlite, openOpenCodeDb, type OpenCodeDb, type OpenCodeSession, type SqliteModule } from './opencode.js';
+import {
+  loadSqlite,
+  openOpenCodeDb,
+  type OpenCodeDb,
+  type OpenCodeFork,
+  type OpenCodeSession,
+  type SqliteModule,
+} from './opencode.js';
 import { createPiParser, piSessionId } from './pi.js';
 import { ALL_SOURCES, DEDUPED_SOURCES, type Source, type UsageRecord } from './types.js';
 
@@ -101,6 +108,8 @@ interface Prepared {
   records: UsageRecord[];
   cursor: FileCursor;
   codexState?: CodexState;
+  /** An OpenCode fork's cutoff, kept for when its boundary stops resolving. */
+  opencodeFork?: OpenCodeFork;
   /** The rollout was last read from another path. */
   switching: boolean;
 }
@@ -308,7 +317,19 @@ interface OpenCodePass {
 }
 
 /** Each OpenCode session is one ledger entry; its path is the database's. */
-const openCodeFileId = (sessionId: string) => `opencode:${sessionId}`;
+const OPENCODE_PREFIX = 'opencode:';
+const openCodeFileId = (sessionId: string) => `${OPENCODE_PREFIX}${sessionId}`;
+
+/** The fork cutoffs the ledger keeps for this database's sessions, by session id. */
+function knownForks(ledger: Ledger, path: string): Map<string, OpenCodeFork> {
+  const known = new Map<string, OpenCodeFork>();
+  for (const id of ledger.fileIds()) {
+    const entry = ledger.file(id)!;
+    if (entry.source !== 'opencode' || entry.path !== path || !entry.opencodeFork) continue;
+    if (id.startsWith(OPENCODE_PREFIX)) known.set(id.slice(OPENCODE_PREFIX.length), entry.opencodeFork);
+  }
+  return known;
+}
 
 function skipOpenCode(err: unknown, pass: Pass): void {
   pass.result.filesSkipped++;
@@ -319,7 +340,7 @@ function skipOpenCode(err: unknown, pass: Pass): void {
  * Opens OpenCode's database and lists its sessions; the caller closes it. null when there is no
  * database, or when it can't be found, opened or listed (logged once).
  */
-function openOpenCode(pass: Pass): OpenCodePass | null {
+function openOpenCode(ledger: Ledger, pass: Pass): OpenCodePass | null {
   const { opts } = pass;
   let db: OpenCodeDb | undefined;
   try {
@@ -328,7 +349,7 @@ function openOpenCode(pass: Pass): OpenCodePass | null {
     const sqlite = opts.sqlite === undefined ? loadSqlite() : opts.sqlite;
     if (sqlite === null) throw new Error(`Node ${process.version} has no node:sqlite; use Node 22.15 or newer`);
     db = openOpenCodeDb(path, sqlite);
-    return { path, db, sessions: db.sessions(), ok: true };
+    return { path, db, sessions: db.sessions(knownForks(ledger, path)), ok: true };
   } catch (err) {
     db?.close();
     skipOpenCode(err, pass);
@@ -350,9 +371,11 @@ function stageOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): Prepared[]
     const entry = ledger.file(fileId);
     if (entry && !entry.needsFullRead && sameSignature(entry.cursor, session.signature)) continue;
     try {
-      const records = oc.db.records(session.id);
+      const records = oc.db.records(session.id, session.cutoff);
       const target: Target = { source: 'opencode', fileId, path: oc.path };
-      staged.push({ target, kind: 'full', records, cursor: session.signature, switching: false });
+      const p: Prepared = { target, kind: 'full', records, cursor: session.signature, switching: false };
+      if (session.fork) p.opencodeFork = session.fork;
+      staged.push(p);
     } catch (err) {
       oc.ok = false;
       skipOpenCode(err, pass);
@@ -415,7 +438,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   ];
   // OpenCode never goes through readLines: its changed sessions are read from the database first,
   // all from one snapshot (C1), and its sessions are discovered only if every read succeeded.
-  const oc = sources.has('opencode') ? openOpenCode(pass) : null;
+  const oc = sources.has('opencode') ? openOpenCode(ledger, pass) : null;
   let staged: Prepared[] = [];
   try {
     if (oc) staged = stageOpenCode(ledger, oc, pass);
