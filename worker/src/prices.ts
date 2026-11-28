@@ -22,10 +22,26 @@ const MIN_PRICED_MODELS = 200;
 // D1 caps a row at 2 MB. The compact table is a few hundred KB; refuse anything near the cap.
 const MAX_TABLE_BYTES = 1_500_000;
 
-/** An empty map if no table has been fetched yet. */
+// The parsed table, kept for the isolate's lifetime. A stored table never changes under the same
+// `fetched_at` (`publish` only moves it forward, and the placeholder row at 0 is always empty), so
+// that value identifies it.
+let cachedTable: { fetchedAt: number; table: RateTable } | null = null;
+
+/**
+ * The stored table; an empty map if no table has been fetched yet. Reads only `fetched_at` while
+ * the cached parse is current, and the json (a few hundred KB) only when it changed.
+ */
 export async function loadRateTable(db: D1Database): Promise<RateTable> {
-  const row = await db.prepare('SELECT json FROM price_table WHERE id = 1').first<{ json: string }>();
-  return row === null ? new Map() : deserializeRateTable(row.json);
+  const head = await db.prepare('SELECT fetched_at FROM price_table WHERE id = 1').first<{ fetched_at: number }>();
+  if (head === null) return new Map();
+  if (cachedTable?.fetchedAt === head.fetched_at) return cachedTable.table;
+  const row = await db
+    .prepare('SELECT json, fetched_at FROM price_table WHERE id = 1')
+    .first<{ json: string; fetched_at: number }>();
+  if (row === null) return new Map();
+  // Keyed by the fetched_at read with the json, in case a refresh landed between the two reads.
+  cachedTable = { fetchedAt: row.fetched_at, table: deserializeRateTable(row.json) };
+  return cachedTable.table;
 }
 
 /**
