@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getMe, getSummary, getSessions, createDevice, deleteDevice, logout, renameDevice } from '../api';
+import { getMe, getSessions, createDevice, deleteDevice, logout, renameDevice } from '../api';
 
 function mockFetch(body: unknown, status = 200) {
   return vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }));
@@ -14,16 +14,6 @@ describe('api client', () => {
     const me = await getMe();
     expect(me.id).toBe('u1');
     expect(f).toHaveBeenCalledWith('/api/me', expect.objectContaining({ credentials: 'include' }));
-  });
-
-  it('getSummary serializes filters into the query string', async () => {
-    const f = mockFetch({ totals: { sessions: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, totalCost: 0 }, byDay: [], bySource: [], byModel: [], byProject: [], byDevice: [] });
-    vi.stubGlobal('fetch', f);
-    await getSummary({ source: 'claude', from: '2026-06-01' });
-    const url = f.mock.calls[0][0] as string;
-    expect(url).toContain('/api/summary?');
-    expect(url).toContain('source=claude');
-    expect(url).toContain('from=2026-06-01');
   });
 
   it('getSessions appends the cursor', async () => {

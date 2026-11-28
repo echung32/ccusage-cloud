@@ -9,7 +9,9 @@ const { title = 'ccusage-cloud' } = Astro.props;
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#183b30" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
     <meta name="description" content="A personal workspace for understanding AI usage across your devices, sources, and projects." />
     <title>{title}</title>
     <ClientRouter />

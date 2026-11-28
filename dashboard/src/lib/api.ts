@@ -1,4 +1,4 @@
-import type { Me, Summary, SessionsPage, Filters, EnrollCode } from "./types";
+import type { Me, SessionsPage, Filters, EnrollCode } from "./types";
 
 const GATEWAY =
   import.meta.env.PUBLIC_AUTH_GATEWAY ?? "https://auth.ethanchung.dev";
@@ -87,10 +87,6 @@ export async function renameDevice(
       body: JSON.stringify({ label }),
     }),
   );
-}
-
-export async function getSummary(filters: Filters): Promise<Summary> {
-  return json<Summary>(await fetch(`/api/summary${qs(filters)}`, { ...base }));
 }
 
 export async function getSessions(

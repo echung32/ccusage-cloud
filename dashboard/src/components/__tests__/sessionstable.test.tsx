@@ -9,7 +9,7 @@ afterEach(() => {
 });
 
 describe("SessionsTable", () => {
-  it("renders session rows in me scope", async () => {
+  it("renders session rows with their tokens and cost", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockImplementation((url: string) => {
@@ -33,8 +33,9 @@ describe("SessionsTable", () => {
                   source: "claude-code",
                   sessionId: "abc",
                   deviceId: "d1",
-                  totalTokens: 100,
-                  totalCost: 0.5,
+                  legacy: false,
+                  tokens: 100,
+                  costUsd: 0.5,
                   firstActivity: null,
                   lastActivity: "2026-06-24T10:00:00Z",
                   modelsUsed: ["claude-opus-4-8"],
@@ -50,6 +51,9 @@ describe("SessionsTable", () => {
     );
     render(<SessionsTable />);
     await waitFor(() => expect(screen.getByText("abc")).toBeInTheDocument());
+    // Tokens and cost come from the /api/sessions `tokens` and `costUsd` fields.
+    expect(screen.getByText("100")).toBeInTheDocument();
+    expect(screen.getByText("$0.50")).toBeInTheDocument();
   });
 
   it("loads personal sessions on a legacy group URL", async () => {
@@ -68,8 +72,9 @@ describe("SessionsTable", () => {
                         source: "cursor",
                         sessionId: "personal",
                         deviceId: "d1",
-                        totalTokens: 1,
-                        totalCost: 0,
+                        legacy: false,
+                        tokens: 1,
+                        costUsd: 0,
                         firstActivity: null,
                         lastActivity: null,
                         modelsUsed: [],
@@ -117,8 +122,9 @@ describe("SessionsTable", () => {
                   source: "claude-code",
                   sessionId: "abc",
                   deviceId: "d1",
-                  totalTokens: 100,
-                  totalCost: 0.5,
+                  legacy: false,
+                  tokens: 100,
+                  costUsd: 0.5,
                   firstActivity: null,
                   lastActivity: "2026-06-24T10:00:00Z",
                   modelsUsed: ["claude-opus-4-8"],
@@ -162,8 +168,9 @@ describe("SessionsTable", () => {
                   source: "claude-code",
                   sessionId: "s1",
                   deviceId: "d1",
-                  totalTokens: 100,
-                  totalCost: 0.5,
+                  legacy: false,
+                  tokens: 100,
+                  costUsd: 0.5,
                   firstActivity: null,
                   lastActivity: "2026-06-24T10:00:00Z",
                   modelsUsed: ["claude-opus-4-8"],
@@ -173,8 +180,9 @@ describe("SessionsTable", () => {
                   source: "cursor",
                   sessionId: "s2",
                   deviceId: "d1",
-                  totalTokens: 200,
-                  totalCost: 1.0,
+                  legacy: false,
+                  tokens: 200,
+                  costUsd: 1.0,
                   firstActivity: null,
                   lastActivity: "2026-06-24T11:00:00Z",
                   modelsUsed: ["gpt-4"],
@@ -235,8 +243,9 @@ describe("SessionsTable", () => {
                     source: "claude-code",
                     sessionId: "shared-id",
                     deviceId: "d1",
-                    totalTokens: 200,
-                    totalCost: 1.0,
+                    legacy: false,
+                    tokens: 200,
+                    costUsd: 1.0,
                     firstActivity: null,
                     lastActivity: "2026-06-24T11:00:00Z",
                     modelsUsed: ["claude-opus-4-8"],
@@ -258,8 +267,9 @@ describe("SessionsTable", () => {
                   source: "claude-code",
                   sessionId: "shared-id",
                   deviceId: "d1",
-                  totalTokens: 100,
-                  totalCost: 0.5,
+                  legacy: false,
+                  tokens: 100,
+                  costUsd: 0.5,
                   firstActivity: null,
                   lastActivity: "2026-06-24T10:00:00Z",
                   modelsUsed: ["claude-opus-4-8"],

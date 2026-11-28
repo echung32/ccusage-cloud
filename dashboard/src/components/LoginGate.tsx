@@ -8,7 +8,7 @@ export function LoginGate() {
     let current = true;
     getMe()
       .then(() => {
-        if (current) window.location.href = "/overview";
+        if (current) window.location.href = "/";
       })
       .catch((error) => {
         if (!current) return;

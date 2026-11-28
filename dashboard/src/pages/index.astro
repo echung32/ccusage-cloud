@@ -1,7 +1,7 @@
 ---
 import Dashboard from '../layouts/Dashboard.astro';
-import { LoginGate } from '../components/LoginGate';
+import { UsagePage } from '../components/usage/UsagePage';
 ---
-<Dashboard title="ccusage-cloud">
-  <LoginGate client:only="react" />
+<Dashboard title="Usage — ccusage-cloud">
+  <UsagePage client:only="react" />
 </Dashboard>

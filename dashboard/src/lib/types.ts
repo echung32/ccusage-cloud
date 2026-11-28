@@ -10,69 +10,19 @@ export interface DeviceInfo {
   lastSeenAt: number | null;
   revokedAt: number | null;
 }
-export interface SummaryTotals {
-  sessions: number;
-  totalTokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheCreationTokens: number;
-  cacheReadTokens: number;
-  totalCost: number;
-}
-export interface ByDay {
-  day: string;
-  totalTokens: number;
-  totalCost: number;
-}
-export interface ByDaySource {
-  day: string;
-  source: string;
-  totalTokens: number;
-  totalCost: number;
-}
-export interface BySource {
-  source: string;
-  totalTokens: number;
-  totalCost: number;
-  sessions: number;
-}
-export interface ByModel {
-  model: string;
-  totalTokens: number;
-  totalCost: number;
-}
-export interface ByProject {
-  projectPath: string;
-  totalTokens: number;
-  totalCost: number;
-  sessions: number;
-}
-export interface ByDevice {
-  deviceId: string;
-  label: string;
-  totalTokens: number;
-  totalCost: number;
-  sessions: number;
-}
-export interface Summary {
-  totals: SummaryTotals;
-  byDay: ByDay[];
-  byDaySource: ByDaySource[];
-  bySource: BySource[];
-  byModel: ByModel[];
-  byProject: ByProject[];
-  byDevice: ByDevice[];
-}
+/** One `/api/sessions` row (worker `SessionRow`). */
 export interface SessionItem {
   source: string;
   sessionId: string;
   deviceId: string;
-  totalTokens: number;
-  totalCost: number;
+  /** A ccusage-era session rather than one built from hourly usage. */
+  legacy: boolean;
+  tokens: number;
+  costUsd: number;
   firstActivity: string | null;
   lastActivity: string | null;
   modelsUsed: string[];
-  projectPath: string | null;
+  projectPath: string;
 }
 export interface SessionsPage {
   sessions: SessionItem[];

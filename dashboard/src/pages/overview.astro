@@ -1,7 +1,4 @@
 ---
-import Dashboard from '../layouts/Dashboard.astro';
-import { Overview } from '../components/Overview';
+import Redirect from '../layouts/Redirect.astro';
 ---
-<Dashboard title="Overview — ccusage-cloud">
-  <Overview client:only="react" />
-</Dashboard>
+<Redirect to="/" />

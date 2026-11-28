@@ -1,6 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Overview } from "../src/components/Overview";
 import { LoginGate } from "../src/components/LoginGate";
 
 const canRun =
@@ -8,12 +7,12 @@ const canRun =
 
 afterEach(() => vi.restoreAllMocks());
 
-describe.skipIf(!canRun)("e2e: login -> overview", () => {
-  it("an authenticated viewer is redirected and overview shows totals", async () => {
+// Task 13 renames this file and extends it to assert the Usage hero.
+describe.skipIf(!canRun)("e2e: login -> usage", () => {
+  it("an authenticated viewer is redirected to the Usage page", async () => {
     const okMe = {
       id: "gh|u1",
       email: null,
-      publicToGroup: false,
       devices: [
         {
           id: "d1",
@@ -25,54 +24,21 @@ describe.skipIf(!canRun)("e2e: login -> overview", () => {
       ],
     };
     const loc = {
-      href: "https://ccusage.ethanchung.dev/",
+      href: "https://ccusage.ethanchung.dev/login",
     } as unknown as Location;
     vi.stubGlobal("location", loc);
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockImplementation((url: string) => {
-        if (url.startsWith("/api/me"))
-          return Promise.resolve(
-            new Response(JSON.stringify(okMe), { status: 200 }),
-          );
-        if (url.startsWith("/api/summary")) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                totals: {
-                  sessions: 7,
-                  totalTokens: 1000,
-                  inputTokens: 700,
-                  outputTokens: 300,
-                  cacheCreationTokens: 0,
-                  cacheReadTokens: 0,
-                  totalCost: 9.99,
-                },
-                byDay: [
-                  { day: "2026-06-21", totalTokens: 1000, totalCost: 9.99 },
-                ],
-                bySource: [],
-                byModel: [],
-                byProject: [],
-                byDevice: [],
-              }),
-              { status: 200 },
-            ),
-          );
-        }
-        return Promise.resolve(new Response("{}", { status: 200 }));
-      }),
+      vi.fn().mockImplementation((url: string) =>
+        Promise.resolve(
+          url.startsWith("/api/me")
+            ? new Response(JSON.stringify(okMe), { status: 200 })
+            : new Response("{}", { status: 404 }),
+        ),
+      ),
     );
 
-    const gate = render(<LoginGate />);
-    await waitFor(() => expect(loc.href).toContain("/overview"));
-    gate.unmount();
-
-    render(<Overview />);
-    await waitFor(() =>
-      expect(screen.getAllByText("1,000").length).toBeGreaterThan(0),
-    );
-    expect(screen.getByText("7")).toBeInTheDocument();
-    expect(screen.getAllByText(/\$9\.99/).length).toBeGreaterThan(0);
+    render(<LoginGate />);
+    await waitFor(() => expect(loc.href).toBe("/"));
   });
 });

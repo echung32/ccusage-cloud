@@ -5,7 +5,7 @@ import { LoginGate } from "../LoginGate";
 afterEach(() => vi.restoreAllMocks());
 
 describe("LoginGate", () => {
-  it("sends an authenticated viewer to /overview", async () => {
+  it("sends an authenticated viewer to the Usage page at /", async () => {
     const loc = {
       href: "https://ccusage.ethanchung.dev/",
     } as unknown as Location;
@@ -27,7 +27,7 @@ describe("LoginGate", () => {
         ),
     );
     render(<LoginGate />);
-    await waitFor(() => expect(loc.href).toContain("/overview"));
+    await waitFor(() => expect(loc.href).toBe("/"));
   });
 
   it("shows the not-authorized state when returned=1 and still unauthenticated", async () => {

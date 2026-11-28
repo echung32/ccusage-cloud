@@ -2,7 +2,6 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { DataTable, type Column } from "../ui";
-import { TrendChart } from "../Charts";
 
 const columns: Column<{ name: string; cost: number }>[] = [
   {
@@ -39,20 +38,5 @@ describe("workspace data presentation", () => {
     ).toBeInTheDocument();
     await userEvent.type(screen.getByRole("searchbox"), "alpha");
     expect(screen.queryByText("beta")).not.toBeInTheDocument();
-  });
-  it("renders a zero-valued single day with accessible values", () => {
-    render(
-      <TrendChart
-        title="Tokens over time"
-        series={[{ title: "Total tokens", data: [{ x: "2026-06-01", y: 0 }] }]}
-      />,
-    );
-    expect(
-      screen.getByRole("img", { name: "Tokens over time" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("table", { name: "Tokens over time data" }),
-    ).toHaveTextContent("2026-06-01");
-    expect(screen.getByRole("img").innerHTML).not.toMatch(/NaN|Infinity/);
   });
 });

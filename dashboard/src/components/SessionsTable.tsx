@@ -138,20 +138,20 @@ export function SessionsTable() {
                   render: (s) => fmtTime(s.lastActivity),
                 },
                 {
-                  key: "totalTokens",
+                  key: "tokens",
                   label: "Tokens",
-                  render: (s) => fmtInt(s.totalTokens),
+                  render: (s) => fmtInt(s.tokens),
                 },
                 {
-                  key: "totalCost",
+                  key: "costUsd",
                   label: "Cost",
-                  render: (s) => fmtUsd(s.totalCost),
+                  render: (s) => fmtUsd(s.costUsd),
                 },
                 {
                   key: "projectPath",
                   label: "Project",
                   render: (s) => (
-                    <span className="mono">{s.projectPath ?? "(unknown)"}</span>
+                    <span className="mono">{s.projectPath || "(unknown)"}</span>
                   ),
                 },
               ]}
