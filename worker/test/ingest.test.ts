@@ -105,20 +105,50 @@ describe('POST /ingest sources', () => {
 });
 
 describe('POST /ingest/usage sources', () => {
-  const file = (source: string) => ({
-    files: [{ fileKey: 'b'.repeat(16), source, rev: 1, hash: 'bbbbbbbbbbbbbbbb', seg: 0, segs: 1, buckets: [] }],
+  const bucket = (output: number) => ({
+    hour: '2026-07-01T00',
+    sessionId: 'sess-1',
+    model: 'm-x',
+    speed: 'standard',
+    projectPath: '/w',
+    input: 5,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    output,
+    reasoning: 0,
+    requests: 1,
+    legacyIds: [],
   });
-  const send = async (token: string, source: string) =>
+  const send = async (token: string, source: string, fileKey: string, buckets: unknown[]) =>
     SELF.fetch('https://example.com/ingest/usage', {
       method: 'POST',
       headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify(file(source)),
+      body: JSON.stringify({
+        files: [{ fileKey, source, rev: 1, hash: 'bbbbbbbbbbbbbbbb', seg: 0, segs: 1, buckets }],
+      }),
     });
-  it('accepts pi and opencode, rejects an unknown source', async () => {
-    const { token } = await seedDevice(env);
-    expect((await send(token, 'opencode')).status).toBe(200);
-    expect((await send(token, 'pi')).status).toBe(200);
-    expect((await send(token, 'gemini')).status).toBe(400);
+  const stored = (userId: string, fileKey: string) =>
+    env.DB.prepare('SELECT source, input, output FROM usage_hourly WHERE user_id=? AND file_key=?')
+      .bind(userId, fileKey)
+      .all<{ source: string; input: number; output: number }>();
+
+  it.each([
+    ['opencode', 'c'.repeat(16), 7],
+    ['pi', 'd'.repeat(16), 9],
+  ])('stores a %s bucket', async (source, fileKey, output) => {
+    const { token, userId } = await seedDevice(env);
+    const res = await send(token, source, fileKey, [bucket(output)]);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { files: Array<{ accepted: boolean }> };
+    expect(body.files[0]!.accepted).toBe(true);
+    expect((await stored(userId, fileKey)).results).toEqual([{ source, input: 5, output }]);
+  });
+
+  it('rejects an unknown source', async () => {
+    const { token, userId } = await seedDevice(env);
+    expect((await send(token, 'gemini', 'e'.repeat(16), [bucket(1)])).status).toBe(400);
+    expect((await stored(userId, 'e'.repeat(16))).results).toEqual([]);
   });
 });
 
