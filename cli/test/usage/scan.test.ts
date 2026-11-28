@@ -1,9 +1,9 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { bucketKey, Ledger } from '../../src/usage/ledger.js';
+import { fileKeyOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
 import { scanAll, type ScanOptions } from '../../src/usage/scan.js';
 import type { UsageBucket } from '../../src/usage/types.js';
 
@@ -12,14 +12,39 @@ const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buf
 let home: string;
 let logs: string[];
 let opts: ScanOptions;
+let server: Map<string, UsageBucket[]>;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'usage-scan-'));
   logs = [];
   opts = { env: {}, home, redact: false, log: (m) => logs.push(m) };
+  server = new Map();
 });
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
+
+/** What the server does under R8: replace each posted file's rows wholesale. */
+function upload(l: Ledger): number {
+  const dirty = l.dirtyFiles();
+  for (const f of dirty) server.set(f.fileKey, f.buckets);
+  l.markClean(dirty.map((f) => f.fileKey));
+  return dirty.length;
+}
+
+const sumOf = (buckets: UsageBucket[]) =>
+  buckets.reduce(
+    (acc, b) => ({ input: acc.input + b.tokens.input, output: acc.output + b.tokens.output, requests: acc.requests + b.requests }),
+    { input: 0, output: 0, requests: 0 },
+  );
+const serverTotals = () => sumOf([...server.values()].flat());
+/** Scan, upload, and return the server's totals. */
+const sync = (l: Ledger, o: ScanOptions = opts) => {
+  scanAll(l, o);
+  upload(l);
+  return serverTotals();
+};
+const sortedFiles = (l: Ledger) =>
+  l.dirtyFiles().sort((a, b) => a.fileKey.localeCompare(b.fileKey)).map((f) => ({ ...f, buckets: [...f.buckets].sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y))) }));
 
 const claudeLine = (id: string, output: number, at = '2026-07-24T10:05:00.000Z') =>
   JSON.stringify({
@@ -30,6 +55,11 @@ const claudeLine = (id: string, output: number, at = '2026-07-24T10:05:00.000Z')
     requestId: `req-${id}`,
     message: { id: `msg-${id}`, model: 'claude-x', usage: { input_tokens: 1, output_tokens: output } },
   });
+const claudeDir = () => {
+  const dir = join(home, '.claude', 'projects', '-Users-x-repo');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+};
 
 const UUID = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
 const STEM = `rollout-2026-07-24T10-00-00-${UUID}`;
@@ -59,160 +89,201 @@ const codexLines = (turns: number) => {
   }
   return `${lines.join('\n')}\n`;
 };
-
-const totals = (l: Ledger) => {
-  const buckets: UsageBucket[] = [...l.dirtyBuckets()];
-  return buckets.reduce(
-    (acc, b) => ({ input: acc.input + b.tokens.input, output: acc.output + b.tokens.output, requests: acc.requests + b.requests }),
-    { input: 0, output: 0, requests: 0 },
-  );
+const sessionsDir = () => {
+  const dir = join(home, '.codex', 'sessions', '2026', '07', '24');
+  mkdirSync(dir, { recursive: true });
+  return dir;
 };
+const setMtime = (path: string, ms: number) => utimesSync(path, new Date(ms), new Date(ms));
 
 describe('scanAll', () => {
   it('mid-write (Review Focus 1)', () => {
-    const dir = join(home, '.claude', 'projects', '-Users-x-repo');
-    mkdirSync(dir, { recursive: true });
-    const f = join(dir, 'sess-1.jsonl');
+    const f = join(claudeDir(), 'sess-1.jsonl');
     const third = claudeLine('c', 300);
     writeFileSync(f, `${claudeLine('a', 1)}\n${claudeLine('b', 20)}\n${third.slice(0, 30)}`);
     const l = new Ledger();
     expect(scanAll(l, opts)).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0 });
-    expect(totals(l)).toEqual({ input: 2, output: 21, requests: 2 });
+    upload(l);
+    expect(serverTotals()).toEqual({ input: 2, output: 21, requests: 2 });
     appendFileSync(f, `${third.slice(30)}\n`);
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 3, output: 321, requests: 3 });
+    expect(sync(l)).toEqual({ input: 3, output: 321, requests: 3 });
     expect(scanAll(l, opts).filesRead).toBe(0); // unchanged
-    expect(totals(l)).toEqual({ input: 3, output: 321, requests: 3 });
-    expect(l.dirtyBuckets()[0]!.legacyIds).toEqual(['sess-1']);
+    expect(l.stats().dirtyFiles).toBe(0);
+    expect(server.get(fileKeyOf(f))![0]!.legacyIds).toEqual(['sess-1']);
   });
 
-  it('a deleted file is never reset: its buckets stay unchanged and clean', () => {
-    const dir = join(home, '.claude', 'projects', 'p');
-    mkdirSync(dir, { recursive: true });
+  it('a full rebuild reproduces identical per-file bucket sets', () => {
+    const dir = claudeDir();
+    const f = join(dir, 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 5)}\n`);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('a', 5)}\n${claudeLine('b', 7, '2026-07-24T11:00:00.000Z')}\n`);
+    const rollout = join(sessionsDir(), `${STEM}.jsonl`);
+    const all = codexLines(3).split('\n');
+    writeFileSync(rollout, `${all.slice(0, 3).join('\n')}\n`);
+    const l = new Ledger();
+    scanAll(l, opts);
+    appendFileSync(f, `${claudeLine('c', 9)}\n`);
+    appendFileSync(rollout, `${all.slice(3, 5).join('\n')}\n`);
+    scanAll(l, opts);
+    const fresh = new Ledger();
+    scanAll(fresh, opts);
+    expect(sortedFiles(l)).toEqual(sortedFiles(fresh));
+    expect(sortedFiles(fresh)).toHaveLength(3);
+  });
+
+  it('a deleted file is never reset: the server keeps its rows and nothing is dirty', () => {
+    const dir = claudeDir();
     const gone = join(dir, 'sess-1.jsonl');
     const live = join(dir, 'sess-1-sidechain.jsonl');
     writeFileSync(gone, `${claudeLine('a', 5)}\n`);
-    writeFileSync(live, `${claudeLine('b', 2)}\n`); // same session/hour/model: one shared bucket
+    writeFileSync(live, `${claudeLine('b', 2)}\n`); // same bucket key, separate file rows
     const l = new Ledger();
-    scanAll(l, opts);
-    l.markClean(l.dirtyBuckets().map(bucketKey));
+    expect(sync(l)).toEqual({ input: 2, output: 7, requests: 2 });
     unlinkSync(gone);
     expect(scanAll(l, opts)).toEqual({ filesRead: 0, filesSkipped: 0, zstdSkipped: 0 });
-    expect(l.stats()).toEqual({ files: 1, buckets: 1, dirty: 0 });
+    expect(l.stats()).toEqual({ files: 1, buckets: 1, dirtyFiles: 0 });
     expect(l.file(gone)).toBeUndefined();
-    // The live file appends to the shared bucket: the upload includes the deleted file's part.
+    // The live file appends to the same bucket key: the server total includes both files.
     appendFileSync(live, `${claudeLine('c', 30)}\n`);
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 3, output: 37, requests: 3 });
+    expect(sync(l)).toEqual({ input: 3, output: 37, requests: 3 });
   });
 
-  it('drops a deleted file’s clean buckets, and keeps dirty ones until uploaded', () => {
-    const dir = join(home, '.claude', 'projects', 'p');
-    mkdirSync(dir, { recursive: true });
+  it('C1: a bucket key reopened after its only file was deleted keeps the old usage', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    writeFileSync(a, `${claudeLine('a', 10)}\n`);
+    const l = new Ledger();
+    sync(l);
+    unlinkSync(a);
+    sync(l);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('b', 2)}\n`);
+    expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
+  });
+
+  it('a deleted file that is still dirty waits until it has been uploaded', () => {
+    const a = join(claudeDir(), 'a.jsonl');
+    writeFileSync(a, `${claudeLine('a', 10)}\n`);
+    const l = new Ledger();
+    scanAll(l, opts);
+    unlinkSync(a);
+    scanAll(l, opts);
+    expect(l.stats().dirtyFiles).toBe(1);
+    expect(upload(l)).toBe(1);
+    scanAll(l, opts);
+    expect(l.stats()).toEqual({ files: 0, buckets: 0, dirtyFiles: 0 });
+    expect(serverTotals()).toEqual({ input: 1, output: 10, requests: 1 });
+  });
+
+  it('C2: a deleted owner keeps a surviving copy suppressed for 45 days', () => {
+    const dir = claudeDir();
     const a = join(dir, 'a.jsonl');
     const b = join(dir, 'b.jsonl');
-    writeFileSync(a, `${claudeLine('a', 5, '2026-07-24T10:05:00.000Z')}\n`);
-    writeFileSync(b, `${claudeLine('b', 6, '2026-07-24T11:05:00.000Z')}\n`);
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
+    const now = Date.parse('2026-11-01T00:00:00Z');
     const l = new Ledger();
-    scanAll(l, opts);
-    l.markClean(l.dirtyBuckets().filter((x) => x.hour.endsWith('T10')).map(bucketKey)); // only a's
+    expect(sync(l, { ...opts, now })).toEqual({ input: 2, output: 12, requests: 2 });
     unlinkSync(a);
-    unlinkSync(b);
-    scanAll(l, opts);
-    expect(l.stats()).toEqual({ files: 0, buckets: 1, dirty: 1 });
-    expect(totals(l)).toEqual({ input: 1, output: 6, requests: 1 });
-    l.markClean(l.dirtyBuckets().map(bucketKey));
-    scanAll(l, opts);
-    expect(l.stats()).toEqual({ files: 0, buckets: 0, dirty: 0 });
+    sync(l, { ...opts, now });
+    // Rewritten with a new head, so it is re-read whole.
+    writeFileSync(b, `\n${claudeLine('x', 2)}\n${claudeLine('k', 10)}\n`);
+    expect(scanAll(l, { ...opts, now: now + TOMBSTONE_MS - 1 }).filesRead).toBeGreaterThan(0);
+    upload(l);
+    expect(serverTotals()).toEqual({ input: 2, output: 12, requests: 2 });
   });
 
-  it('keeps entries for files that still exist outside the scanned roots', () => {
-    const dir = join(home, '.claude', 'projects', 'p');
-    mkdirSync(dir, { recursive: true });
-    const f = join(dir, 'a.jsonl');
-    writeFileSync(f, `${claudeLine('a', 5)}\n`);
+  it('C3: rewriting an owner lets a sibling copy take over the request', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
     const l = new Ledger();
-    scanAll(l, opts);
-    scanAll(l, { ...opts, env: { CLAUDE_CONFIG_DIR: join(home, 'elsewhere') } });
-    expect(l.file(f)).toBeDefined();
-    expect(scanAll(l, opts).filesRead).toBe(0);
-    expect(totals(l)).toEqual({ input: 1, output: 5, requests: 1 });
-  });
-
-  it('a message streamed across two reads is merged, not double counted', () => {
-    const dir = join(home, '.claude', 'projects', 'p');
-    mkdirSync(dir, { recursive: true });
-    const f = join(dir, 'a.jsonl');
-    writeFileSync(f, `${claudeLine('a', 5)}\n`);
-    const l = new Ledger();
-    scanAll(l, opts);
-    appendFileSync(f, `${claudeLine('a', 50)}\n${claudeLine('b', 1)}\n`);
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 2, output: 51, requests: 2 });
+    expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
+    writeFileSync(a, `${claudeLine('y', 1)}\n`);
+    expect(sync(l)).toEqual({ input: 3, output: 13, requests: 3 });
   });
 
   it('a rewritten Claude file is reset and re-read', () => {
-    const dir = join(home, '.claude', 'projects', 'p');
-    mkdirSync(dir, { recursive: true });
-    const f = join(dir, 'sess-1.jsonl');
+    const f = join(claudeDir(), 'sess-1.jsonl');
     writeFileSync(f, `${claudeLine('a', 5)}\n${claudeLine('b', 5)}\n`);
     const l = new Ledger();
-    scanAll(l, opts);
+    sync(l);
     writeFileSync(f, `${claudeLine('z', 7)}\n`);
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 1, output: 7, requests: 1 });
+    expect(sync(l)).toEqual({ input: 1, output: 7, requests: 1 });
+  });
+
+  it('keeps entries for files that still exist outside the scanned roots', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 5)}\n`);
+    const l = new Ledger();
+    sync(l);
+    scanAll(l, { ...opts, env: { CLAUDE_CONFIG_DIR: join(home, 'elsewhere') } });
+    expect(l.file(f)).toBeDefined();
+    expect(scanAll(l, opts).filesRead).toBe(0);
+  });
+
+  it('a message streamed across two reads is merged, not double counted', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 5)}\n`);
+    const l = new Ledger();
+    sync(l);
+    appendFileSync(f, `${claudeLine('a', 50)}\n${claudeLine('b', 1)}\n`);
+    expect(sync(l)).toEqual({ input: 2, output: 51, requests: 2 });
+  });
+
+  it('I1: turning redaction on rebuilds every file without plaintext projects', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 5)}\n`);
+    const l = new Ledger();
+    scanAll(l, opts); // not uploaded
+    scanAll(l, { ...opts, redact: true });
+    const paths = l.dirtyFiles().flatMap((x) => x.buckets.map((b) => b.projectPath));
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toMatch(/^[0-9a-f]{64}$/);
+    expect(logs.some((m) => m.includes('Redaction'))).toBe(true);
   });
 
   it('codex append restores parser state', () => {
-    const dir = join(home, '.codex', 'sessions', '2026', '07', '24');
-    mkdirSync(dir, { recursive: true });
-    const f = join(dir, `${STEM}.jsonl`);
+    const f = join(sessionsDir(), `${STEM}.jsonl`);
     const all = codexLines(3).split('\n');
     writeFileSync(f, `${all.slice(0, 4).join('\n')}\n`); // meta, context, 2 turns
     const l = new Ledger();
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 200, output: 20, requests: 2 });
+    expect(sync(l)).toEqual({ input: 200, output: 20, requests: 2 });
     expect(l.file(`codex:${UUID}`)!.codexState!.sessionId).toBe(UUID);
     appendFileSync(f, `${all[4]}\n`);
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 300, output: 30, requests: 3 });
-    const [b] = l.dirtyBuckets();
+    expect(sync(l)).toEqual({ input: 300, output: 30, requests: 3 });
+    const [b] = server.get(fileKeyOf(`codex:${UUID}`))!;
     expect(b).toMatchObject({ source: 'codex', sessionId: UUID, model: 'gpt-x', projectPath: '-w-repo' });
     expect(b!.legacyIds).toEqual([STEM, `2026/07/24/${STEM}`]);
   });
 
-  it('codex append without stored state re-reads the whole file', () => {
-    const dir = join(home, '.codex', 'sessions', '2026', '07', '24');
-    mkdirSync(dir, { recursive: true });
-    const f = join(dir, `${STEM}.jsonl`);
-    const all = codexLines(2).split('\n');
+  it('I2: codex append with missing or unusable state re-reads the whole file', () => {
+    const f = join(sessionsDir(), `${STEM}.jsonl`);
+    const all = codexLines(3).split('\n');
     writeFileSync(f, `${all.slice(0, 3).join('\n')}\n`);
     const l = new Ledger();
-    scanAll(l, opts);
-    const entry = l.file(`codex:${UUID}`)!;
-    l.setCursor(`codex:${UUID}`, entry.path, entry.cursor); // drops codexState
+    sync(l);
+    l.file(`codex:${UUID}`)!.codexState = {} as never;
     appendFileSync(f, `${all[3]}\n`);
-    scanAll(l, opts);
-    expect(totals(l)).toEqual({ input: 200, output: 20, requests: 2 });
+    expect(sync(l)).toEqual({ input: 200, output: 20, requests: 2 });
+    delete l.file(`codex:${UUID}`)!.codexState;
+    appendFileSync(f, `${all[4]}\n`);
+    expect(sync(l)).toEqual({ input: 300, output: 30, requests: 3 });
+    expect(logs).toEqual([]);
   });
 
   it.skipIf(!zstdCompress)('codex compressed+moved (Review Focus 2)', () => {
     const content = codexLines(2);
-    const sessions = join(home, '.codex', 'sessions', '2026', '07', '24');
-    mkdirSync(sessions, { recursive: true });
-    const plain = join(sessions, `${STEM}.jsonl`);
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
     writeFileSync(plain, content);
     const l = new Ledger();
-    scanAll(l, opts);
-    const expected = totals(l);
-    expect(expected).toEqual({ input: 200, output: 20, requests: 2 });
+    expect(sync(l)).toEqual({ input: 200, output: 20, requests: 2 });
 
     unlinkSync(plain);
-    const zst = join(sessions, `${STEM}.jsonl.zst`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
     writeFileSync(zst, zstdCompress!(Buffer.from(content)));
     expect(scanAll(l, opts).filesRead).toBe(1);
-    expect(totals(l)).toEqual(expected);
-    expect(l.stats().files).toBe(1);
+    expect(l.stats()).toEqual({ files: 1, buckets: 1, dirtyFiles: 0 }); // same buckets
     expect(l.file(`codex:${UUID}`)!.codexState).toBeUndefined(); // never appended
 
     unlinkSync(zst);
@@ -220,34 +291,68 @@ describe('scanAll', () => {
     mkdirSync(archived, { recursive: true });
     writeFileSync(join(archived, `${STEM}.jsonl.zst`), zstdCompress!(Buffer.from(content)));
     expect(scanAll(l, opts).filesRead).toBe(1);
-    expect(totals(l)).toEqual(expected);
     expect(l.stats().files).toBe(1);
+    expect(sync(l)).toEqual({ input: 200, output: 20, requests: 2 });
   });
 
-  it.skipIf(!zstdCompress)('reads one physical file per rollout id, preferring .zst', () => {
-    const content = codexLines(2);
-    const sessions = join(home, '.codex', 'sessions', '2026', '07', '24');
-    mkdirSync(sessions, { recursive: true });
-    writeFileSync(join(sessions, `${STEM}.jsonl`), content);
-    const zst = join(sessions, `${STEM}.jsonl.zst`);
-    writeFileSync(zst, zstdCompress!(Buffer.from(content)));
+  it.skipIf(!zstdCompress)('C4: a newer plain → zst copy with fewer tokens does not replace the rollout', () => {
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
+    writeFileSync(plain, codexLines(2));
+    setMtime(plain, 1_000_000);
+    const l = new Ledger();
+    sync(l);
+    writeFileSync(zst, zstdCompress!(Buffer.from(codexLines(1))));
+    setMtime(zst, 2_000_000);
+    scanAll(l, opts);
+    expect(l.file(`codex:${UUID}`)!.path).toBe(plain);
+    expect(l.stats().dirtyFiles).toBe(0);
+    expect(serverTotals()).toEqual({ input: 200, output: 20, requests: 2 });
+  });
+
+  it.skipIf(!zstdCompress)('C4: a newer zst → plain copy with fewer tokens does not replace the rollout', () => {
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
+    writeFileSync(zst, zstdCompress!(Buffer.from(codexLines(2))));
+    setMtime(zst, 1_000_000);
+    const l = new Ledger();
+    sync(l);
+    writeFileSync(plain, codexLines(1));
+    setMtime(plain, 2_000_000);
+    scanAll(l, opts);
+    expect(l.file(`codex:${UUID}`)!.path).toBe(zst);
+    expect(l.stats().dirtyFiles).toBe(0);
+    expect(serverTotals()).toEqual({ input: 200, output: 20, requests: 2 });
+  });
+
+  it.skipIf(!zstdCompress)('picks the newest copy of a rollout, then the larger', () => {
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
+    writeFileSync(plain, codexLines(2));
+    writeFileSync(zst, zstdCompress!(Buffer.from(codexLines(2))));
+    setMtime(plain, 2_000_000);
+    setMtime(zst, 1_000_000);
     const l = new Ledger();
     expect(scanAll(l, opts).filesRead).toBe(1);
-    expect(l.file(`codex:${UUID}`)!.path).toBe(zst);
-    expect(totals(l)).toEqual({ input: 200, output: 20, requests: 2 });
+    expect(l.file(`codex:${UUID}`)!.path).toBe(plain);
+    setMtime(zst, 2_000_000); // tie: the plain file is larger
+    const l2 = new Ledger();
+    scanAll(l2, opts);
+    expect(l2.file(`codex:${UUID}`)!.path).toBe(plain);
   });
 
-  it('without zstd, reads the plain .jsonl of a rollout that also has a .zst', () => {
-    const content = codexLines(2);
-    const sessions = join(home, '.codex', 'sessions', '2026', '07', '24');
-    mkdirSync(sessions, { recursive: true });
-    const plain = join(sessions, `${STEM}.jsonl`);
-    writeFileSync(plain, content);
-    writeFileSync(join(sessions, `${STEM}.jsonl.zst`), 'compressed copy');
+  it('R7: without zstd, reads the plain .jsonl of a rollout that also has a .zst', () => {
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
+    writeFileSync(plain, codexLines(2));
+    writeFileSync(zst, 'compressed copy');
+    setMtime(plain, 1_000_000);
+    setMtime(zst, 2_000_000); // newer, but unreadable here
     const l = new Ledger();
     expect(scanAll(l, { ...opts, zstd: null })).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0 });
     expect(l.file(`codex:${UUID}`)!.path).toBe(plain);
-    expect(totals(l)).toEqual({ input: 200, output: 20, requests: 2 });
+    upload(l);
+    expect(serverTotals()).toEqual({ input: 200, output: 20, requests: 2 });
     expect(logs).toEqual([]);
   });
 
@@ -263,15 +368,13 @@ describe('scanAll', () => {
   });
 
   it('logs an unreadable file and continues', () => {
-    const dir = join(home, '.claude', 'projects', 'p');
-    mkdirSync(dir, { recursive: true });
+    const dir = claudeDir();
     writeFileSync(join(dir, 'a.jsonl'), `${claudeLine('a', 5)}\n`);
     writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('b', 5)}\n`);
-    const l = new Ledger();
-    // A corrupt .zst makes the reader throw inside decompression.
     const sessions = join(home, '.codex', 'sessions');
     mkdirSync(sessions, { recursive: true });
     writeFileSync(join(sessions, `${STEM}.jsonl.zst`), 'not zstd');
+    const l = new Ledger();
     const result = scanAll(l, { ...opts, zstd: () => { throw new Error('bad frame'); } });
     expect(result).toEqual({ filesRead: 2, filesSkipped: 1, zstdSkipped: 0 });
     expect(logs).toHaveLength(1);

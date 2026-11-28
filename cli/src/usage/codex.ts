@@ -460,3 +460,48 @@ function codexSpeed(serviceTier: unknown): Speed {
   if (serviceTier === 'ultrafast') return 'ultrafast';
   return 'standard';
 }
+
+const SPEEDS: readonly unknown[] = ['standard', 'fast', 'ultrafast'];
+
+function isStoredUsage(value: unknown): value is CodexTokenUsage {
+  return (
+    isObject(value) &&
+    !Array.isArray(value) &&
+    isCodexTokenUsage(value as Record<keyof CodexTokenUsage, unknown>)
+  );
+}
+
+function isStoredRequest(value: unknown): boolean {
+  return (
+    isObject(value) &&
+    Number.isFinite(value['timestampMs']) &&
+    typeof value['model'] === 'string' &&
+    SPEEDS.includes(value['speed']) &&
+    isStoredUsage(value['usage'])
+  );
+}
+
+/** Whether a persisted value has every field `parseCodexLine` reads, so an append can resume from it. */
+export function isCodexState(value: unknown): value is CodexState {
+  if (!isObject(value)) return false;
+  const s = value;
+  const starts = s['seenSequenceStarts'];
+  const pending = s['unreportedRequests'];
+  return (
+    typeof s['sessionId'] === 'string' &&
+    typeof s['cwd'] === 'string' &&
+    typeof s['model'] === 'string' &&
+    SPEEDS.includes(s['speed']) &&
+    typeof s['sawSessionMeta'] === 'boolean' &&
+    (s['lastUsageSignature'] === null || typeof s['lastUsageSignature'] === 'string') &&
+    (s['lastCumulativeUsage'] === null || isStoredUsage(s['lastCumulativeUsage'])) &&
+    Array.isArray(starts) &&
+    starts.every((x) => typeof x === 'string') &&
+    (s['latestCumulativeAtMs'] === null || Number.isFinite(s['latestCumulativeAtMs'])) &&
+    (pending === null || (Array.isArray(pending) && pending.every(isStoredRequest))) &&
+    typeof s['requestLedgerActive'] === 'boolean' &&
+    Number.isFinite(s['malformedRecords']) &&
+    typeof s['suppressingForkCopies'] === 'boolean' &&
+    Number.isFinite(s['forkCopyAnchorMs'])
+  );
+}
