@@ -8,7 +8,8 @@ import {
   codexRoots,
   defaultZstd,
   listLogFiles,
-  readNewLines,
+  readLines,
+  type BeginRead,
   type FileCursor,
   type ReadResult,
   type ZstdFn,
@@ -35,7 +36,12 @@ export interface ScanOptions {
    * after reconciling with the server, so only server-confirmed files are compacted (R32).
    */
   compact?: boolean;
+  /** Log a progress line each time this many more bytes have been read (default PROGRESS_BYTES). */
+  progressBytes?: number;
 }
+
+/** A large first scan logs its progress every 256 MiB read. */
+export const PROGRESS_BYTES = 256 * 1024 * 1024;
 
 export interface ScanResult {
   filesRead: number;
@@ -49,6 +55,36 @@ interface Target {
   source: Source;
   fileId: string;
   path: string;
+}
+
+/** Logs how far a long scan has got. */
+class Progress {
+  private files = 0;
+  private bytes = 0;
+  private next: number;
+
+  constructor(
+    private readonly every: number,
+    private readonly log: ((msg: string) => void) | undefined,
+  ) {
+    this.next = every;
+  }
+
+  add(bytes: number): void {
+    this.files++;
+    this.bytes += bytes;
+    if (this.bytes < this.next) return;
+    this.log?.(`Scanning usage logs: ${this.files} file(s), ${(this.bytes / 2 ** 20).toFixed(1)} MiB read so far.`);
+    this.next = (Math.floor(this.bytes / this.every) + 1) * this.every;
+  }
+}
+
+/** What every read in one scan shares. */
+interface Pass {
+  zstd: ZstdFn | null;
+  opts: ScanOptions;
+  result: ScanResult;
+  progress: Progress;
 }
 
 /** A successful read, parsed but not yet applied to the ledger. */
@@ -127,52 +163,57 @@ function skip(read: ReadResult & { kind: 'skipped' }, path: string, opts: ScanOp
 }
 
 /** Reads and parses one file without touching the ledger. undefined: unchanged or skipped. */
-function prepare(
-  ledger: Ledger,
-  target: Target,
-  zstd: ZstdFn | null,
-  opts: ScanOptions,
-  result: ScanResult,
-  forceFull: boolean,
-): Prepared | undefined {
+function prepare(ledger: Ledger, target: Target, pass: Pass, forceFull: boolean): Prepared | undefined {
   const { source, fileId, path } = target;
+  const { zstd, opts, result } = pass;
   const entry = ledger.file(fileId);
   // Another copy of a rollout (moved, compressed or decompressed) is read whole and compared.
   const switching = entry !== undefined && entry.path !== path;
   const prev = forceFull || switching || !entry || entry.needsFullRead ? null : entry.cursor;
   const stored = entry?.codexState;
   const resumable = isCodexState(stored) ? stored : null;
-  let read: ReadResult = readNewLines(path, prev, zstd);
   // A compacted entry has no buckets to append to, and a Codex append needs usable parser state.
-  if (read.kind === 'append' && (entry?.buckets == null || (source === 'codex' && resumable === null))) {
-    read = readNewLines(path, null, zstd);
-  }
+  const appendable = entry?.buckets != null && (source !== 'codex' || resumable !== null);
+
+  // Lines are parsed as they are read, so only the records are held (I7).
+  let records: UsageRecord[] = [];
+  let codexState: CodexState | undefined;
+  const begin: BeginRead = (kind) => {
+    const out: UsageRecord[] = (records = []);
+    if (source === 'codex') {
+      const state = kind === 'append' ? structuredClone(resumable!) : initialCodexState();
+      codexState = state;
+      return (line) => {
+        for (const r of parseCodexLine(line, state)) out.push(r);
+      };
+    }
+    return (line) => {
+      for (const r of parseClaudeLine(line)) out.push(r);
+    };
+  };
+  let read: ReadResult = readLines(path, prev, begin, { zstd, appendable });
   if (read.kind === 'unchanged') return undefined;
   if (read.kind === 'skipped') {
     skip(read, path, opts, result);
     return undefined;
   }
-
-  let codexState: CodexState | undefined;
-  let records: UsageRecord[];
-  if (source === 'codex') {
-    const state = read.kind === 'append' && resumable ? structuredClone(resumable) : initialCodexState();
-    records = read.lines.flatMap((line) => parseCodexLine(line, state));
-    // A `.zst` is only ever read whole, so its state would never be used again.
-    if (!path.endsWith('.zst')) codexState = state;
-  } else {
-    records = read.lines.flatMap((line) => parseClaudeLine(line));
-    // A message streamed across two reads repeats its key; re-read the file so it merges in one read.
-    if (read.kind === 'append' && records.some((r) => r.dedupeKey !== null && ledger.ownsKey(fileId, r.dedupeKey))) {
-      read = readNewLines(path, null, zstd);
-      if (read.kind === 'skipped') {
-        skip(read, path, opts, result);
-        return undefined;
-      }
-      if (read.kind !== 'full') return undefined;
-      records = read.lines.flatMap((line) => parseClaudeLine(line));
+  pass.progress.add(read.bytes);
+  // A message streamed across two reads repeats its key; re-read the file so it merges in one read.
+  if (
+    source === 'claude' &&
+    read.kind === 'append' &&
+    records.some((r) => r.dedupeKey !== null && ledger.ownsKey(fileId, r.dedupeKey))
+  ) {
+    read = readLines(path, null, begin, { zstd });
+    if (read.kind === 'skipped') {
+      skip(read, path, opts, result);
+      return undefined;
     }
+    if (read.kind !== 'full') return undefined;
+    pass.progress.add(read.bytes);
   }
+  // A `.zst` is only ever read whole, so its state would never be used again.
+  if (path.endsWith('.zst')) codexState = undefined;
   result.filesRead++;
   // A `.zst` cursor is compared by size and mtime only; its head is never read.
   const cursor = path.endsWith('.zst') ? { ...read.cursor, head: '' } : read.cursor;
@@ -211,14 +252,8 @@ function apply(ledger: Ledger, p: Prepared, result: ScanResult): string[][] {
  *   directory above it, couldn't be read). An incomplete directory keeps its whole group marked,
  *   so every directory linked by the claim is re-derived again on the next scan.
  */
-function rederive(
-  ledger: Ledger,
-  targets: Target[],
-  listFailed: string[],
-  zstd: ZstdFn | null,
-  opts: ScanOptions,
-  result: ScanResult,
-): void {
+function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass: Pass): void {
+  const { opts, result } = pass;
   const dirs = new Set(ledger.rederiveGroups().flat());
   if (dirs.size === 0) return;
   for (const id of ledger.fileIds()) {
@@ -233,7 +268,7 @@ function rederive(
   for (const target of bySeq(ledger, inDirs)) {
     let p: Prepared | undefined;
     try {
-      p = prepare(ledger, target, zstd, opts, result, true);
+      p = prepare(ledger, target, pass, true);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
@@ -262,6 +297,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   const result: ScanResult = { filesRead: 0, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 };
   const now = opts.now ?? Date.now();
   const zstd = opts.zstd === undefined ? defaultZstd() : opts.zstd;
+  const pass: Pass = { zstd, opts, result, progress: new Progress(opts.progressBytes ?? PROGRESS_BYTES, opts.log) };
   if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-uploading usage.');
   // First, so a directory whose keys it releases is re-derived in this scan.
   ledger.expireTombstones(now);
@@ -278,14 +314,14 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
 
   for (const target of bySeq(ledger, targets)) {
     try {
-      const p = prepare(ledger, target, zstd, opts, result, false);
+      const p = prepare(ledger, target, pass, false);
       if (p) for (const group of apply(ledger, p, result)) ledger.markRederive(group);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  rederive(ledger, targets, listFailed, zstd, opts, result);
+  rederive(ledger, targets, listFailed, pass);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,

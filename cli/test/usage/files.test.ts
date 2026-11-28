@@ -2,12 +2,13 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, 
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   claudeRoots,
   codexRolloutId,
   codexRoots,
   listLogFiles,
+  readLines,
   readNewLines,
 } from '../../src/usage/files.js';
 
@@ -218,5 +219,81 @@ describe('readNewLines', () => {
     const r = readNewLines(join(dir, 'nope.jsonl'), null);
     expect(r.kind).toBe('skipped');
     if (r.kind === 'skipped') expect(r.reason).toBe('error');
+  });
+});
+
+describe('readLines (I7: chunked decoding)', () => {
+  const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer }).zstdCompressSync;
+  const collect = (path: string, prev: Parameters<typeof readLines>[1], o: Parameters<typeof readLines>[3]) => {
+    const lines: string[] = [];
+    const kinds: string[] = [];
+    const r = readLines(path, prev, (kind) => {
+      kinds.push(kind);
+      return (line) => lines.push(line);
+    }, o);
+    return { r, lines, kinds };
+  };
+  const content = Buffer.concat([
+    Buffer.from('{"a":"héllo"}\r\n'),
+    Buffer.from(`{"long":"${'y'.repeat(50)}"}\n`),
+    Buffer.from('\n'),
+    Buffer.from('{"b":"日本"}\r\n'),
+    Buffer.from('{"partial":'),
+  ]);
+  const expected = ['{"a":"héllo"}', `{"long":"${'y'.repeat(50)}"}`, '', '{"b":"日本"}'];
+
+  it('splits lines across 3-byte chunks: multi-byte characters, CRLF and long lines', () => {
+    const f = join(dir, 'a.jsonl');
+    writeFileSync(f, content);
+    const { r, lines, kinds } = collect(f, null, { chunkBytes: 3 });
+    expect(kinds).toEqual(['full']);
+    expect(lines).toEqual(expected);
+    if (r.kind !== 'full') throw new Error();
+    expect(r.cursor.offset).toBe(content.length - '{"partial":'.length);
+    appendFileSync(f, '1}\n');
+    const next = collect(f, r.cursor, { chunkBytes: 3 });
+    expect(next.kinds).toEqual(['append']);
+    expect(next.lines).toEqual(['{"partial":1}']);
+    if (next.r.kind !== 'append') throw new Error();
+    expect(next.r.cursor.offset).toBe(content.length + 3);
+  });
+
+  it.skipIf(!zstdCompress)('splits decompressed input in chunks too', () => {
+    const f = join(dir, 'a.jsonl.zst');
+    writeFileSync(f, zstdCompress!(content));
+    const { r, lines } = collect(f, null, { chunkBytes: 3 });
+    expect(r.kind).toBe('full');
+    expect(lines).toEqual(expected);
+  });
+
+  it('never decodes more than one line into a single string', () => {
+    const f = join(dir, 'a.jsonl');
+    const line = `{"n":"${'z'.repeat(100)}"}`;
+    writeFileSync(f, `${line}\n`.repeat(200));
+    const decode = vi.spyOn(Buffer.prototype, 'toString');
+    const longest = () => Math.max(...decode.mock.contexts.map((b) => (b as Buffer).length));
+    try {
+      const whole = readNewLines(f, null);
+      expect(whole.kind === 'full' && whole.lines).toHaveLength(200);
+      expect(longest()).toBeLessThanOrEqual(line.length + 1);
+      decode.mockClear();
+      const { lines } = collect(f, null, {});
+      expect(lines).toHaveLength(200);
+      expect(longest()).toBeLessThanOrEqual(line.length + 1);
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it('an append that may not be applied is read whole', () => {
+    const f = join(dir, 'a.jsonl');
+    writeFileSync(f, '{"a":1}\n');
+    const first = collect(f, null, {});
+    if (first.r.kind !== 'full') throw new Error();
+    appendFileSync(f, '{"b":2}\n');
+    const { kinds, lines } = collect(f, first.r.cursor, { appendable: false });
+    expect(kinds).toEqual(['full']);
+    expect(lines).toEqual(['{"a":1}', '{"b":2}']);
+    expect(collect(f, null, {}).r.kind).toBe('full');
   });
 });

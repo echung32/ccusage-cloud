@@ -762,6 +762,18 @@ describe('scanAll', () => {
     expect(logs[0]).toMatch(/2 .*zst/);
   });
 
+  it('I7: logs progress while a large scan reads its files', () => {
+    const dir = claudeDir();
+    writeFileSync(join(dir, 'a.jsonl'), `${claudeLine('a', 5)}\n`);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('b', 5)}\n`);
+    const l = new Ledger();
+    scanAll(l, { ...opts, progressBytes: 1 });
+    expect(logs.filter((m) => /^Scanning usage logs: \d+ file\(s\), [\d.]+ MiB read/.test(m))).toHaveLength(2);
+    logs.length = 0;
+    scanAll(new Ledger(), opts); // the default threshold is far above these files
+    expect(logs).toEqual([]);
+  });
+
   it('logs an unreadable file and continues', () => {
     const dir = claudeDir();
     writeFileSync(join(dir, 'a.jsonl'), `${claudeLine('a', 5)}\n`);

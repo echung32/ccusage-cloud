@@ -59,17 +59,39 @@ export interface FileCursor {
   head: string;
 }
 
+/** A read's outcome. Its lines went to the handler `begin` returned; none are kept here. */
 export type ReadResult =
-  | { kind: 'append'; lines: string[]; cursor: FileCursor }
-  | { kind: 'full'; lines: string[]; cursor: FileCursor }
+  | { kind: 'append' | 'full'; cursor: FileCursor; /** Bytes read from disk. */ bytes: number }
   | { kind: 'unchanged' }
   | { kind: 'skipped'; reason: 'zstd-unsupported' | 'error'; message?: string };
+
+/** readNewLines' result: a read's outcome with its lines collected. */
+export type LinesResult =
+  | { kind: 'append' | 'full'; lines: string[]; cursor: FileCursor }
+  | Exclude<ReadResult, { kind: 'append' | 'full' }>;
 
 export type ZstdFn = (b: Buffer) => Buffer;
 
 /** This Node's `zlib.zstdDecompressSync`, or null before 22.15. */
 export const defaultZstd = (): ZstdFn | null =>
   (zlib as unknown as { zstdDecompressSync?: ZstdFn }).zstdDecompressSync ?? null;
+
+/**
+ * Bytes read from disk (or, for a `.zst`, decompressed bytes split) at a time. Each line is
+ * decoded on its own, so no string is ever longer than one line, whatever the file's size (I7).
+ */
+export const READ_CHUNK_BYTES = 4 * 1024 * 1024;
+
+export interface ReadOpts {
+  /** Omitted: this Node's zstd. null: a `.zst` is skipped as unsupported. */
+  zstd?: ZstdFn | null;
+  chunkBytes?: number;
+  /** false: a read that would be an append reads the whole file instead (default true). */
+  appendable?: boolean;
+}
+
+/** Called once a read's kind is known, before any line; returns the handler for its lines. */
+export type BeginRead = (kind: 'append' | 'full') => (line: string) => void;
 
 function headHash(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
@@ -86,19 +108,38 @@ function readRange(fd: number, start: number, length: number): Buffer {
   return filled === length ? buf : buf.subarray(0, filled);
 }
 
-/** Complete lines of `buf` (CR stripped) and the byte count they consume. */
-function splitComplete(buf: Buffer): { lines: string[]; consumed: number } {
-  const end = buf.lastIndexOf(0x0a);
-  if (end < 0) return { lines: [], consumed: 0 };
-  const lines = buf
-    .subarray(0, end)
-    .toString('utf8')
-    .split('\n')
-    .map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
-  return { lines, consumed: end + 1 };
+/**
+ * Splits pushed bytes into complete lines (CR stripped) and decodes each line by itself. A line
+ * split across chunks is held as bytes until its newline arrives. A final line with no newline is
+ * never emitted; `consumed` counts the bytes of the lines that were.
+ */
+class LineSplitter {
+  private parts: Buffer[] = [];
+  private pushed = 0;
+  consumed = 0;
+
+  constructor(private readonly onLine: (line: string) => void) {}
+
+  push(chunk: Buffer): void {
+    let start = 0;
+    for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, start)) {
+      const piece = chunk.subarray(start, nl);
+      const bytes = this.parts.length > 0 ? Buffer.concat([...this.parts, piece]) : piece;
+      this.parts = [];
+      const line = bytes.toString('utf8');
+      this.onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+      this.consumed = this.pushed + nl + 1;
+      start = nl + 1;
+    }
+    // A copy: the caller reuses the chunk's memory for its next read.
+    if (start < chunk.length) this.parts.push(Buffer.from(chunk.subarray(start)));
+    this.pushed += chunk.length;
+  }
 }
 
-function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn | null): ReadResult {
+function readLinesUnsafe(path: string, prev: FileCursor | null, begin: BeginRead, opts: ReadOpts): ReadResult {
+  const zstd = opts.zstd === undefined ? defaultZstd() : opts.zstd;
+  const chunkBytes = opts.chunkBytes ?? READ_CHUNK_BYTES;
   if (path.endsWith('.zst')) {
     const st = statSync(path);
     if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return { kind: 'unchanged' };
@@ -106,16 +147,18 @@ function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn 
     const fd = openSync(path, 'r');
     try {
       const compressed = readRange(fd, 0, st.size);
-      const { lines } = splitComplete(zstd(compressed));
+      const data = zstd(compressed);
+      const splitter = new LineSplitter(begin('full'));
+      for (let i = 0; i < data.length; i += chunkBytes) splitter.push(data.subarray(i, i + chunkBytes));
       return {
         kind: 'full',
-        lines,
         cursor: {
           size: st.size,
           mtimeMs: st.mtimeMs,
           offset: st.size,
           head: headHash(compressed.subarray(0, HEAD_BYTES)),
         },
+        bytes: compressed.length,
       };
     } finally {
       closeSync(fd);
@@ -135,32 +178,45 @@ function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn 
     }
     // Only growth is an append: a file that changed without growing (an in-place correction past
     // the head, or a truncation) is read whole.
-    const append = prev !== null && sameHead && st.size > prev.size;
+    const append = opts.appendable !== false && prev !== null && sameHead && st.size > prev.size;
+    const kind = append ? 'append' : 'full';
     const start = append ? prev.offset : 0;
-    const { lines, consumed } = splitComplete(readRange(fd, start, st.size - start));
+    const splitter = new LineSplitter(begin(kind));
+    const buf = Buffer.allocUnsafe(Math.max(1, Math.min(chunkBytes, st.size - start)));
+    let pos = start;
+    while (pos < st.size) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, st.size - pos), pos);
+      if (n === 0) break;
+      splitter.push(buf.subarray(0, n));
+      pos += n;
+    }
     return {
-      kind: append ? 'append' : 'full',
-      lines,
-      cursor: {
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        offset: start + consumed,
-        head: headHash(head),
-      },
+      kind,
+      cursor: { size: st.size, mtimeMs: st.mtimeMs, offset: start + splitter.consumed, head: headHash(head) },
+      bytes: pos - start,
     };
   } finally {
     closeSync(fd);
   }
 }
 
-export function readNewLines(
-  path: string,
-  prev: FileCursor | null,
-  zstd: ZstdFn | null = defaultZstd(),
-): ReadResult {
+/**
+ * Reads the lines added since `prev` (every line when `prev` is null or the file was replaced),
+ * handing each complete line to the handler `begin` returns. An error, the handler's included,
+ * skips the file instead of throwing.
+ */
+export function readLines(path: string, prev: FileCursor | null, begin: BeginRead, opts: ReadOpts = {}): ReadResult {
   try {
-    return readNewLinesUnsafe(path, prev, zstd);
+    return readLinesUnsafe(path, prev, begin, opts);
   } catch (err) {
     return { kind: 'skipped', reason: 'error', message: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** readLines with the lines collected into an array, for small files. */
+export function readNewLines(path: string, prev: FileCursor | null, zstd: ZstdFn | null = defaultZstd()): LinesResult {
+  const lines: string[] = [];
+  const r = readLines(path, prev, () => (line) => lines.push(line), { zstd });
+  if (r.kind === 'unchanged' || r.kind === 'skipped') return r;
+  return { kind: r.kind, lines, cursor: r.cursor };
 }
