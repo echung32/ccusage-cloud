@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   claudeRoots,
@@ -20,6 +20,16 @@ afterEach(() => {
 });
 
 describe('roots', () => {
+  it('defaults home to homedir()', () => {
+    expect(claudeRoots({})).toEqual([
+      join(homedir(), '.claude', 'projects'),
+      join(homedir(), '.config', 'claude', 'projects'),
+    ]);
+    expect(codexRoots({})).toEqual([
+      join(homedir(), '.codex', 'sessions'),
+      join(homedir(), '.codex', 'archived_sessions'),
+    ]);
+  });
   it('claudeRoots default', () => {
     expect(claudeRoots({}, '/h')).toEqual([
       join('/h', '.claude', 'projects'),
@@ -60,6 +70,12 @@ describe('codexRolloutId', () => {
       codexRolloutId('/x/rollout-2026-11-27T16-35-54-01a22002-5936-7f32-ab01-f90e224ec255.jsonl.zst'),
     ).toBe('01a22002-5936-7f32-ab01-f90e224ec255');
     expect(codexRolloutId('/x/rollout-2026-11-27T16-35-54-01a22002-5936-7f32-ab01-f90e224ec255.jsonl')).toBe(
+      '01a22002-5936-7f32-ab01-f90e224ec255',
+    );
+    expect(codexRolloutId('/x/01a22002-5936-7f32-ab01-f90e224ec255.jsonl')).toBe(
+      '01a22002-5936-7f32-ab01-f90e224ec255',
+    );
+    expect(codexRolloutId('/x/01a22002-5936-7f32-ab01-f90e224ec255.jsonl.zst')).toBe(
       '01a22002-5936-7f32-ab01-f90e224ec255',
     );
     expect(codexRolloutId('/x/notes.jsonl')).toBeNull();
@@ -120,13 +136,51 @@ describe('readNewLines', () => {
     expect(r2.kind).toBe('full');
   });
 
-  it('reads zstd whole and skips when unsupported', () => {
+  const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer }).zstdCompressSync;
+
+  it.skipIf(!zstdCompress)('reads zstd whole', () => {
     const f = join(dir, 'a.jsonl.zst');
-    writeFileSync(f, zstdCompressSync(Buffer.from('{"a":1}\n{"b":2}\n{"c":')));
+    writeFileSync(f, zstdCompress!(Buffer.from('{"a":1}\n{"b":2}\n{"c":')));
     const r = readNewLines(f, null);
     expect(r.kind).toBe('full');
     if (r.kind === 'full') expect(r.lines).toEqual(['{"a":1}', '{"b":2}']);
+  });
+
+  it('skips .zst when zstd is unsupported', () => {
+    const f = join(dir, 'a.jsonl.zst');
+    writeFileSync(f, 'not really zstd');
     expect(readNewLines(f, null, null)).toEqual({ kind: 'skipped', reason: 'zstd-unsupported' });
+  });
+
+  it('detects same-size, same-mtime replacement via head', () => {
+    const f = join(dir, 'a.jsonl');
+    writeFileSync(f, '{"a":1}\n');
+    const t = new Date(1_700_000_000_000);
+    utimesSync(f, t, t);
+    const r1 = readNewLines(f, null);
+    if (r1.kind !== 'full') throw new Error();
+    writeFileSync(f, '{"z":9}\n');
+    utimesSync(f, t, t);
+    const r2 = readNewLines(f, r1.cursor);
+    expect(r2.kind).toBe('full');
+    if (r2.kind === 'full') expect(r2.lines).toEqual(['{"z":9}']);
+  });
+
+  it('reassembles a multi-byte character split across reads', () => {
+    const f = join(dir, 'a.jsonl');
+    const l1 = Buffer.from('{"a":"héllo"}\n');
+    const l2 = Buffer.from('{"b":"日本"}\r\n');
+    const cut = l2.indexOf(0xe6) + 1; // mid-character
+    writeFileSync(f, Buffer.concat([l1, l2.subarray(0, cut)]));
+    const r1 = readNewLines(f, null);
+    if (r1.kind !== 'full') throw new Error();
+    expect(r1.lines).toEqual(['{"a":"héllo"}']);
+    expect(r1.cursor.offset).toBe(l1.length);
+    appendFileSync(f, l2.subarray(cut));
+    const r2 = readNewLines(f, r1.cursor);
+    if (r2.kind !== 'append') throw new Error();
+    expect(r2.lines).toEqual(['{"b":"日本"}']);
+    expect(r2.cursor.offset).toBe(l1.length + l2.length);
   });
 
   it('skips on error instead of throwing', () => {

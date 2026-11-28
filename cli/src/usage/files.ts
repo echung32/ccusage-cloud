@@ -1,11 +1,12 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import * as zlib from 'node:zlib';
 
 const HEAD_BYTES = 64;
-const UUID_TAIL = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const UUID_TAIL = /(?:^|-)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
-export function claudeRoots(env: NodeJS.ProcessEnv = process.env, home = ''): string[] {
+export function claudeRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()): string[] {
   const configured = env.CLAUDE_CONFIG_DIR?.trim();
   const bases = configured
     ? configured
@@ -16,7 +17,7 @@ export function claudeRoots(env: NodeJS.ProcessEnv = process.env, home = ''): st
   return bases.map((b) => join(b, 'projects'));
 }
 
-export function codexRoots(env: NodeJS.ProcessEnv = process.env, home = ''): string[] {
+export function codexRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()): string[] {
   const base = env.CODEX_HOME ?? join(home, '.codex');
   return [join(base, 'sessions'), join(base, 'archived_sessions')];
 }
@@ -88,19 +89,13 @@ function splitComplete(buf: Buffer): { lines: string[]; consumed: number } {
   return { lines, consumed: end + 1 };
 }
 
-export function readNewLines(
-  path: string,
-  prev: FileCursor | null,
-  zstd: ZstdFn | null = defaultZstd(),
-): ReadResult {
-  let fd: number | null = null;
-  try {
+function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn | null): ReadResult {
+  if (path.endsWith('.zst')) {
     const st = statSync(path);
     if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return { kind: 'unchanged' };
-
-    if (path.endsWith('.zst')) {
-      if (!zstd) return { kind: 'skipped', reason: 'zstd-unsupported' };
-      fd = openSync(path, 'r');
+    if (!zstd) return { kind: 'skipped', reason: 'zstd-unsupported' };
+    const fd = openSync(path, 'r');
+    try {
       const compressed = readRange(fd, 0, st.size);
       const { lines } = splitComplete(zstd(compressed));
       return {
@@ -113,22 +108,26 @@ export function readNewLines(
           head: compressed.subarray(0, HEAD_BYTES).toString('base64'),
         },
       };
+    } finally {
+      closeSync(fd);
     }
+  }
 
-    fd = openSync(path, 'r');
+  const fd = openSync(path, 'r');
+  try {
+    const st = fstatSync(fd);
     const head = readRange(fd, 0, Math.min(HEAD_BYTES, st.size));
-    let kind: 'append' | 'full' = 'full';
-    let start = 0;
-    if (prev && st.size >= prev.offset) {
+    let sameHead = false;
+    if (prev) {
       const prevHead = Buffer.from(prev.head, 'base64');
-      if (head.subarray(0, prevHead.length).equals(prevHead)) {
-        kind = 'append';
-        start = prev.offset;
-      }
+      sameHead = head.subarray(0, prevHead.length).equals(prevHead);
+      if (sameHead && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return { kind: 'unchanged' };
     }
+    const append = prev !== null && sameHead && st.size >= prev.offset;
+    const start = append ? prev.offset : 0;
     const { lines, consumed } = splitComplete(readRange(fd, start, st.size - start));
     return {
-      kind,
+      kind: append ? 'append' : 'full',
       lines,
       cursor: {
         size: st.size,
@@ -137,15 +136,19 @@ export function readNewLines(
         head: head.toString('base64'),
       },
     };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readNewLines(
+  path: string,
+  prev: FileCursor | null,
+  zstd: ZstdFn | null = defaultZstd(),
+): ReadResult {
+  try {
+    return readNewLinesUnsafe(path, prev, zstd);
   } catch (err) {
     return { kind: 'skipped', reason: 'error', message: err instanceof Error ? err.message : String(err) };
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close failure
-      }
-    }
   }
 }
