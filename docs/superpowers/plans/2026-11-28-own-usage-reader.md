@@ -343,6 +343,20 @@ export async function syncUsage(cfg: Config, opts?: SyncOpts): Promise<{ uploade
 >   2. `INSERT … SELECT … FROM json_each(?)`, over the flattened buckets
 >   3. the legacy supersede `UPDATE`
 > - A file posted with `buckets: []` deletes that file's rows.
+> - **Amendment R30 — fencing; this is what makes uploads correct even if two syncs overlap.**
+>   - Each file entry carries `rev`, an integer that increases per device. The CLI sets it per sync run as `max(Date.now(), lastRev + 1)`, persisted in the ledger.
+>   - New table `usage_files(user_id, device_id, file_key, rev, updated_at, PRIMARY KEY(user_id, device_id, file_key))`.
+>   - For each file entry:
+>     - If `rev` < stored rev, the entry is **rejected**: none of its rows are touched.
+>     - If `rev` == stored rev, it is applied. This covers retries and continuation segments.
+>     - If `rev` > stored rev and `replace: true`, it is applied and the stored rev updated.
+>     - If `rev` > stored rev and `replace: false` (a continuation without its first segment), it is rejected.
+>   - Enforce this inside the same batch, using `WHERE` guards against `usage_files`.
+>   - The response is `{ files: [{ fileKey, accepted: boolean }] }`.
+>   - Tests:
+>     - a lower rev after a higher one → rejected, and the rows are unchanged;
+>     - a retry of the same segment at the same rev → no duplicates;
+>     - a continuation without its first segment at a new rev → rejected.
 > - **Amendment R26.** Each file entry also carries `replace: boolean`. `true` means delete that file's rows first, then insert. `false` means upsert only, used for the continuation segments of a file larger than 500 buckets, which the CLI splits across requests in order. Statement 1 deletes only for entries with `replace: true`. Statement 2 must be an upsert (`ON CONFLICT … DO UPDATE`), so a retried continuation is idempotent. Add tests for: a 2-segment file → all rows present; a retry of segment 2 → no duplicates.
 > - The test "upserts with absolute values" becomes "replaces a file's rows": posting a file with buckets {h1, h2} and then with {h2} leaves only h2. Add a test that two different files with the same bucket key both count.
 
