@@ -262,26 +262,27 @@ function apply(ledger: Ledger, p: Prepared, result: ScanResult): boolean {
 }
 
 /**
- * Re-derives the ownership of every deduped file (Claude and Pi together) when it is pending
- * (R47): a key was released or claimed out of order, or a tombstone expired, in this scan or an
- * earlier one. Every deduped file is read whole: each listed one, and each other live entry at its
- * last path (one under a root this scan leaves out). The readable ones let go of their keys and
- * are applied in seq order, so first-wins holds across sources.
+ * Re-derives the ownership of every file of one deduped source when it is pending (R47): a key of
+ * that source was released or claimed out of order, or a tombstone of it expired, in this scan or
+ * an earlier one. Sources hash their keys in disjoint domains, so each is re-derived alone. Every
+ * file of the source is read whole: each listed one, and each other live entry at its last path
+ * (one under a root this scan leaves out). The readable ones let go of their keys and are applied
+ * in seq order, so first-wins holds.
  * - A file that can't be read keeps its flag, buckets and keys, and the pass is incomplete; so is
- *   one where a deduped source's directory couldn't be listed. An incomplete pass repeats on the
- *   next scan.
+ *   one where a directory of the source couldn't be listed (`listFailed`). An incomplete pass
+ *   repeats on the next scan that reads the source.
  * - An entry whose file is gone is not read: the server keeps its rows, so it keeps its keys.
- * - A complete pass also drops the retired keys no live file holds (R46).
+ * - A complete pass also drops the source's retired keys no live file holds (R46).
  */
-function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass: Pass): void {
-  if (!ledger.rederivePending()) return;
+function rederive(ledger: Ledger, source: Source, targets: Target[], listFailed: string[], pass: Pass): void {
+  if (!ledger.rederivePending(source)) return;
   const { opts, result } = pass;
-  const all = targets.filter((t) => DEDUPED_SOURCES.has(t.source));
+  const all = targets.filter((t) => t.source === source);
   const listed = new Set(all.map((t) => t.fileId));
   for (const id of ledger.fileIds()) {
     const entry = ledger.file(id)!;
-    if (DEDUPED_SOURCES.has(entry.source) && !listed.has(id) && !isGone(entry.path)) {
-      all.push({ source: entry.source, fileId: id, path: entry.path });
+    if (entry.source === source && !listed.has(id) && !isGone(entry.path)) {
+      all.push({ source, fileId: id, path: entry.path });
     }
   }
   for (const t of all) ledger.markNeedsFullRead(t.fileId);
@@ -304,7 +305,7 @@ function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass:
     const { source, fileId, path } = p.target;
     result.malformedRecords += ledger.replaceFile(fileId, { source, path, ...p }).malformed;
   }
-  ledger.settleRederive(complete);
+  ledger.settleRederive(complete, source);
 }
 
 /** This scan's read of OpenCode's database. */
@@ -401,10 +402,10 @@ export const piFileId = (path: string) => `pi:${path}`;
  * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
  *   OpenCode sessions get theirs only after every changed session was read successfully.
  * - A database that can't be found, opened or read is logged once; no OpenCode entry changes.
- * - When deduped ownership changed (a key released or claimed out of order, or a tombstone
- *   expiring), every Claude and Pi file is re-derived in one pass after the main pass; a pass that
- *   couldn't read them all repeats on the next scan, and so does one this scan's `sources` keeps
- *   from reading every deduped source.
+ * - When a deduped source's ownership changed (a key released or claimed out of order, or a
+ *   tombstone expiring), every file of that source is re-derived in one pass after the main pass;
+ *   a pass that couldn't read them all repeats on the next scan that reads the source. Each source
+ *   (Claude, Pi) has its own pending state, so `sources` settles only the ones it reads.
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days; so is an OpenCode
  *   session missing from the database at its entry's path, when this scan read that database.
  * - Acknowledged files unchanged for 7 days are compacted.
@@ -420,10 +421,12 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   // First, so the keys it retires are settled by this scan's re-derive.
   ledger.expireTombstones(now);
   const sources = new Set<Source>(opts.sources ?? ALL_SOURCES);
-  const listFailed: string[] = [];
+  // Directories that couldn't be listed, by source: each keeps only its own re-derive incomplete.
+  const listFailed: Partial<Record<Source, string[]>> = {};
+  const failed = (source: Source) => (listFailed[source] ??= []);
   const targets: Target[] = [
     ...(sources.has('claude')
-      ? listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl'], listFailed).map(
+      ? listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl'], failed('claude')).map(
           (path): Target => ({ source: 'claude', fileId: path, path }),
         )
       : []),
@@ -431,7 +434,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
       ? codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null)
       : []),
     ...(sources.has('pi')
-      ? listLogFiles(piRoots(opts.env, opts.home), ['.jsonl'], listFailed, PI_SKIP_DIRS).map(
+      ? listLogFiles(piRoots(opts.env, opts.home), ['.jsonl'], failed('pi'), PI_SKIP_DIRS).map(
           (path): Target => ({ source: 'pi', fileId: piFileId(path), path }),
         )
       : []),
@@ -461,14 +464,16 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   for (const target of bySeq(ledger, targets)) {
     try {
       const p = prepare(ledger, target, pass, false);
-      if (p && apply(ledger, p, result)) ledger.markRederive();
+      if (p && apply(ledger, p, result)) ledger.markRederive(target.source);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  // Without every deduped source in this scan, a pending re-derive waits for one that reads them all.
-  if ([...DEDUPED_SOURCES].every((s) => sources.has(s))) rederive(ledger, targets, listFailed, pass);
+  // Each deduped source this scan reads settles its own pending re-derive; the others wait.
+  for (const source of DEDUPED_SOURCES) {
+    if (sources.has(source)) rederive(ledger, source, targets, listFailed[source] ?? [], pass);
+  }
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,

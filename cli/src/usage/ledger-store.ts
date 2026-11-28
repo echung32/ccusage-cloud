@@ -59,10 +59,19 @@ export interface FileEntry {
 
 /** What a deleted file leaves behind for a while, so it can be revived if it comes back. */
 export interface Tombstone {
+  /** The deleted file's source; one saved before tombstones had it is Claude's. */
+  source: Source;
   detectedAt: number;
   ownedKeys: string;
   ackedHash: string;
   seq: number;
+}
+
+/** A deleted file's retired dedupe keys (R46), packed like `ownedKeys`. */
+export interface Retired {
+  /** A deduped source; keys retired before they had one are Claude's. */
+  source: Source;
+  keys: string;
 }
 
 export interface LedgerState {
@@ -72,22 +81,23 @@ export interface LedgerState {
   files: Record<string, FileEntry>;
   tombstones: Record<string, Tombstone>;
   /**
-   * Claude dedupe keys of expired tombstones that a live file still held when they expired (R46),
-   * by the deleted file's id: packed like `ownedKeys`. They suppress their copies for good, since
-   * the server keeps the deleted file's rows. A complete re-derive drops the keys no live file holds.
+   * Dedupe keys of expired tombstones that a live file still held when they expired (R46), by the
+   * deleted file's id. They suppress their copies for good, since the server keeps the deleted
+   * file's rows. A complete re-derive of their source drops the keys no live file holds.
    */
-  retired: Record<string, string>;
+  retired: Record<string, Retired>;
   /**
-   * Claude ownership must be re-derived (R47): a key was released or claimed out of order, or a
-   * tombstone expired. Cleared only by a re-derive pass that read every live Claude file.
+   * The deduped sources whose ownership must be re-derived (R47): a key was released or claimed
+   * out of order, or a tombstone expired. A source is cleared only by a re-derive pass that read
+   * every live file of that source.
    */
-  rederive: boolean;
+  rederive: Source[];
   /** The rev of the latest sync run; every later run's rev is greater. 0 before the first. */
   lastRev: number;
 }
 
 export function emptyState(): LedgerState {
-  return { redact: null, nextSeq: 0, files: {}, tombstones: {}, retired: {}, rederive: false, lastRev: 0 };
+  return { redact: null, nextSeq: 0, files: {}, tombstones: {}, retired: {}, rederive: [], lastRev: 0 };
 }
 
 export function bucketKey(b: BucketFields): string {
@@ -128,9 +138,11 @@ function isOwnedKeys(value: unknown): value is string {
  * - A live entry is an object; a compacted one is the tuple
  *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead, preferPath|null],
  *   with a trailing 1 when pending. With an OpenCode fork cutoff it ends [pending 0|1, [boundary, cutoff]].
- * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq].
- * - `retired` (omitted when empty) maps a deleted file's id to its retired keys (R46).
- * - `rederive` (omitted when false) is 1 while an ownership re-derive is pending (R47).
+ * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq], then its source unless Claude's.
+ * - `retired` (omitted when empty) maps a deleted file's id to its retired keys (R46): the packed
+ *   keys for Claude, else [source, keys].
+ * - `rederive` (omitted when none) lists the deduped sources whose ownership re-derive is pending
+ *   (R47). A ledger saved before per-source state has 1, which means Claude.
  * - `lastRev` (omitted when 0) is the rev of the latest sync run.
  * - Bucket counts are CHANNELS order, then requests.
  */
@@ -158,11 +170,12 @@ interface DiskLedger {
   nextSeq: number;
   dirs: string[];
   files: Record<string, DiskLive | DiskCompact>;
-  tombstones: Record<string, [number, string, string, number]>;
-  retired?: Record<string, string>;
-  rederive?: 1;
+  tombstones: Record<string, DiskTombstone>;
+  retired?: Record<string, string | [Source, string]>;
+  rederive?: Source[];
   lastRev?: number;
 }
+type DiskTombstone = [number, string, string, number] | [number, string, string, number, Source];
 
 function toDisk(state: LedgerState): DiskLedger {
   const dirs: string[] = [];
@@ -206,11 +219,18 @@ function toDisk(state: LedgerState): DiskLedger {
     if (f.opencodeFork) live.opencodeFork = [f.opencodeFork.boundary, f.opencodeFork.cutoff];
     files[id] = live;
   }
-  const tombstones: Record<string, [number, string, string, number]> = {};
-  for (const [id, t] of Object.entries(state.tombstones)) tombstones[id] = [t.detectedAt, t.ownedKeys, t.ackedHash, t.seq];
+  const tombstones: Record<string, DiskTombstone> = {};
+  for (const [id, t] of Object.entries(state.tombstones)) {
+    const base: DiskTombstone = [t.detectedAt, t.ownedKeys, t.ackedHash, t.seq];
+    tombstones[id] = t.source === 'claude' ? base : [...base, t.source];
+  }
   const disk: DiskLedger = { version: LEDGER_VERSION, redact: state.redact, nextSeq: state.nextSeq, dirs, files, tombstones };
-  if (Object.keys(state.retired).length > 0) disk.retired = { ...state.retired };
-  if (state.rederive) disk.rederive = 1;
+  if (Object.keys(state.retired).length > 0) {
+    disk.retired = Object.fromEntries(
+      Object.entries(state.retired).map(([id, r]) => [id, r.source === 'claude' ? r.keys : [r.source, r.keys]]),
+    );
+  }
+  if (state.rederive.length > 0) disk.rederive = [...state.rederive];
   if (state.lastRev > 0) disk.lastRev = state.lastRev;
   return disk;
 }
@@ -317,7 +337,9 @@ function fromDisk(value: unknown): LedgerState {
   if (!isCount(nextSeq) || !Array.isArray(dirs) || !dirs.every((d) => typeof d === 'string')) invalid();
   if (!isObject(files) || Array.isArray(files) || !isObject(tombstones) || Array.isArray(tombstones)) invalid();
   if (!isObject(retired) || Array.isArray(retired)) invalid();
-  if (rederive !== undefined && rederive !== 1) invalid();
+  const pending = rederive === undefined ? [] : rederive === 1 ? ['claude'] : rederive;
+  if (!Array.isArray(pending) || (rederive !== undefined && pending.length === 0)) invalid();
+  if (new Set(pending).size !== pending.length || !pending.every((s) => DEDUPED_SOURCES.has(s as Source))) invalid();
   // Entries, tombstones and retired keys only ever exist after a scan has set the mode.
   const anyState = [files, tombstones, retired].some((o) => Object.keys(o).length > 0);
   if (redact === null && anyState) invalid();
@@ -327,7 +349,7 @@ function fromDisk(value: unknown): LedgerState {
     files: {},
     tombstones: {},
     retired: {},
-    rederive: rederive === 1,
+    rederive: pending as Source[],
     lastRev,
   };
   for (const [id, f] of Object.entries(files)) {
@@ -336,16 +358,19 @@ function fromDisk(value: unknown): LedgerState {
     state.files[id] = entry;
   }
   for (const [id, t] of Object.entries(tombstones)) {
-    if (state.files[id] || !Array.isArray(t) || t.length !== 4) invalid();
-    const [detectedAt, ownedKeys, acked, seq] = t as unknown[];
-    if (!Number.isFinite(detectedAt) || !isOwnedKeys(ownedKeys)) invalid();
+    if (state.files[id] || !Array.isArray(t) || (t.length !== 4 && t.length !== 5)) invalid();
+    const [detectedAt, ownedKeys, acked, seq, source = 'claude'] = t as unknown[];
+    if (!Number.isFinite(detectedAt) || !isOwnedKeys(ownedKeys) || !SOURCES.includes(source)) invalid();
     if (typeof acked !== 'string' || !HEX16.test(acked) || !isCount(seq) || seq >= nextSeq) invalid();
-    state.tombstones[id] = { detectedAt: detectedAt as number, ownedKeys, ackedHash: acked, seq };
+    if (ownedKeys && !DEDUPED_SOURCES.has(source as Source)) invalid();
+    state.tombstones[id] = { source: source as Source, detectedAt: detectedAt as number, ownedKeys, ackedHash: acked, seq };
   }
-  for (const [id, keys] of Object.entries(retired)) {
+  for (const [id, value] of Object.entries(retired)) {
+    const [source, keys] = typeof value === 'string' ? ['claude', value] : Array.isArray(value) && value.length === 2 ? value : invalid();
+    if (!DEDUPED_SOURCES.has(source as Source)) invalid();
     // A file that comes back takes its retired keys, so an id is never both live (or tombstoned) and retired.
     if (state.files[id] || state.tombstones[id] || !isOwnedKeys(keys) || keys === '') invalid();
-    state.retired[id] = keys;
+    state.retired[id] = { source: source as Source, keys };
   }
   return state;
 }

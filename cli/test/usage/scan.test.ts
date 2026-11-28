@@ -573,6 +573,20 @@ describe('scanAll', () => {
     expect(l.ownsKey(b, 'msg-k:req-k')).toBe(true);
   });
 
+  it('I2: --source claude lets a copy take over a key its owner dropped, as before Pi', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('k', 10)}\n`);
+    const claudeOnly: ScanOptions = { ...opts, sources: ['claude'] };
+    const l = new Ledger();
+    expect(sync(l, claudeOnly)).toEqual({ input: 1, output: 10, requests: 1 });
+    writeFileSync(a, '{"type":"user"}\n');
+    expect(sync(l, claudeOnly)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(sync(l, claudeOnly)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(l.rederivePending()).toBe(false);
+  });
+
   it('I3 (R47): an owner cleared in one Claude directory lets a copy in another take over', () => {
     const env = { CLAUDE_CONFIG_DIR: `${join(home, 'c1')},${join(home, 'c2')}` };
     const o = { ...opts, env };
@@ -999,7 +1013,7 @@ describe('scanAll: Pi', () => {
     expect(l.file(piFileId(f))!.codexState).toBeUndefined();
   });
 
-  it('--source pi reads only Pi files, and a pending re-derive waits for a scan that reads Claude too', () => {
+  it('I2: --source pi reads only Pi files and re-derives Pi ownership itself', () => {
     writeFileSync(join(claudeDir(), 'c.jsonl'), `${claudeLine('c', 5)}\n`);
     const a = writePiFile(home, 'a', { replies: [reply('resp_x', T, 1)] });
     const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
@@ -1008,25 +1022,69 @@ describe('scanAll: Pi', () => {
     expect(scanAll(l, piOnly).filesRead).toBe(2);
     expect(l.fileIds().sort()).toEqual([a, b].map(piFileId).sort());
     upload(l);
-    // The earlier file gets a copy of b's reply: ownership is out of order.
+    // The earlier file gets a copy of b's reply: ownership is out of order, and settled now.
     writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
     expect(sync(l, piOnly)).toEqual({ input: 2, output: 11, requests: 2 });
-    expect(l.rederivePending()).toBe(true);
-    expect(l.ownsKey(piFileId(b), `pi:resp_1:${T}`, 'pi')).toBe(true);
-    expect(sync(l)).toEqual({ input: 3, output: 16, requests: 3 });
+    expect(l.rederivePending()).toBe(false);
     expect(l.ownsKey(piFileId(a), `pi:resp_1:${T}`, 'pi')).toBe(true);
     expect(server.get(fileKeyOf(piFileId(b)))).toEqual([]);
+    expect(sync(l, piOnly)).toEqual({ input: 2, output: 11, requests: 2 });
+    expect(sync(l)).toEqual({ input: 3, output: 16, requests: 3 });
+  });
+
+  it('I2: --source pi lets a fork copy take over a reply its owner dropped', () => {
+    const piOnly: ScanOptions = { ...opts, sources: ['pi'] };
+    writePiFile(home, 'a', { replies: [reply('resp_1', T, 10)] });
+    const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+    const l = new Ledger();
+    expect(sync(l, piOnly)).toEqual({ input: 1, output: 10, requests: 1 });
+    writePiFile(home, 'a', { replies: [] });
+    expect(sync(l, piOnly)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(l.ownsKey(piFileId(b), `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(sync(l, piOnly)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(scanAll(l, piOnly).filesRead).toBe(0);
+  });
+
+  it.skipIf(!canChmod)('I2: --source pi settles only Pi; a pending Claude re-derive stays pending', () => {
+    const dir = claudeDir();
+    const ca = join(dir, 'a.jsonl');
+    const cb = join(dir, 'b.jsonl');
+    writeFileSync(ca, `${claudeLine('x', 1)}\n`);
+    writeFileSync(cb, `${claudeLine('k', 10)}\n`);
+    writePiFile(home, 'a', { replies: [reply('resp_1', T, 10)] });
+    const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 3, output: 21, requests: 3 });
+    appendFileSync(ca, `${claudeLine('k', 99)}\n`);
+    chmodSync(cb, 0o000);
+    try {
+      sync(l, { ...opts, sources: ['claude'] });
+    } finally {
+      chmodSync(cb, 0o644);
+    }
+    expect(l.rederivePending('claude')).toBe(true);
+    writePiFile(home, 'a', { replies: [] });
+    expect(sync(l, { ...opts, sources: ['pi'] })).toEqual({ input: 3, output: 21, requests: 3 });
+    expect(l.ownsKey(piFileId(b), `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(l.rederivePending('pi')).toBe(false);
+    expect(l.rederivePending('claude')).toBe(true);
+    expect(sync(l, { ...opts, sources: ['claude'] })).toEqual({ input: 3, output: 110, requests: 3 });
     expect(l.rederivePending()).toBe(false);
   });
 
   it.skipIf(!canChmod)('R25: a Pi directory whose listing fails keeps a pending re-derive', () => {
     const a = writePiFile(home, 'a', { replies: [reply('resp_x', T, 1)] });
-    writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+    const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
     const l = new Ledger();
     expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
     writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
-    expect(sync(l, { ...opts, sources: ['pi'] })).toEqual({ input: 2, output: 11, requests: 2 });
-    expect(l.rederivePending()).toBe(true);
+    chmodSync(b, 0o000); // the re-derive can't read b, so it stays pending
+    try {
+      expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    } finally {
+      chmodSync(b, 0o644);
+    }
+    expect(l.rederivePending('pi')).toBe(true);
     const dir = join(piSessions(), '--w-repo--');
     chmodSync(dir, 0o000);
     try {
@@ -1045,13 +1103,12 @@ describe('scanAll: Pi', () => {
     writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
     const l = new Ledger();
     sync(l);
-    writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
-    sync(l, { ...opts, sources: ['pi'] });
-    expect(l.rederivePending()).toBe(true);
     const artifacts = join(piSessions(), '--w-repo--', 'subagent-artifacts');
     mkdirSync(artifacts);
     chmodSync(artifacts, 0o000);
     try {
+      // The earlier file gets a copy of b's reply: the re-derive runs and completes.
+      writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
       expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
       expect(l.rederivePending()).toBe(false);
       expect(l.ownsKey(piFileId(a), `pi:resp_1:${T}`, 'pi')).toBe(true);

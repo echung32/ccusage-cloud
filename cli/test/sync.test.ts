@@ -767,6 +767,22 @@ describe('syncUsage', () => {
       },
     );
 
+    it('I2: --source pi lets the fork take over a reply its owner dropped', async () => {
+      writePiFile(home, 'a', { replies: [reply('resp_1', T, 10)] });
+      writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+      const piOnly = { sources: ['pi' as const] };
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn, piOnly));
+      expect(rec.server.totalTokens()).toBe(11);
+      writePiFile(home, 'a', { replies: [] });
+      await syncUsage(cfg, opts(rec.fetchFn, piOnly));
+      expect(rec.server.totalTokens()).toBe(11);
+      expect(await syncUsage(cfg, opts(rec.fetchFn, piOnly))).toMatchObject({ uploaded: 0, filesRead: 0 });
+      expect(rec.server.totalTokens()).toBe(11);
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+      expect(rec.server.totalTokens()).toBe(11);
+    });
+
     it('uploads a Pi bucket with the session uuid as its legacy id', async () => {
       const uuid = '01a11b54-501b-7667-a4f2-7c59ee5b6f82';
       writePiFile(home, `2026-10-08T11-44-32-796Z_${uuid}`, { cwd: '/w/repo', replies: [reply('resp_1', T, 10)] });

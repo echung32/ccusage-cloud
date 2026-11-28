@@ -138,7 +138,7 @@ export class Ledger {
       ledger.byFileKey.set(fileKeyOf(id), id);
     }
     for (const [id, t] of Object.entries(ledger.state.tombstones)) ledger.claim(id, hashesOf(t.ownedKeys));
-    for (const [id, keys] of Object.entries(ledger.state.retired)) ledger.claim(id, hashesOf(keys));
+    for (const [id, r] of Object.entries(ledger.state.retired)) ledger.claim(id, hashesOf(r.keys));
     return ledger;
   }
 
@@ -197,7 +197,7 @@ export class Ledger {
       buckets: null,
       billed: 0,
       ackedHash: tombstone?.ackedHash ?? EMPTY_HASH,
-      ownedKeys: tombstone?.ownedKeys ?? retired ?? '',
+      ownedKeys: tombstone?.ownedKeys ?? retired?.keys ?? '',
       needsFullRead: true,
     };
     this.byFileKey.set(fileKeyOf(fileId), fileId);
@@ -232,14 +232,20 @@ export class Ledger {
     return [...out];
   }
 
-  /** Whether a re-derive of every deduped file's ownership is pending (R47), persisted across scans. */
-  rederivePending(): boolean {
-    return this.state.rederive;
+  /**
+   * Whether a re-derive of `source`'s ownership is pending (R47), persisted across scans; without
+   * a source, whether any is.
+   */
+  rederivePending(source?: Source): boolean {
+    return source === undefined ? this.state.rederive.length > 0 : this.state.rederive.includes(source);
   }
 
-  /** Any change to deduped ownership re-derives all of it: releases and late claims are rare (R47). */
-  markRederive(): void {
-    this.state.rederive = true;
+  /**
+   * Any change to a deduped source's ownership re-derives all of that source's: releases and late
+   * claims are rare (R47). Sources hash their keys in disjoint domains, so each is re-derived alone.
+   */
+  markRederive(source: Source = 'claude'): void {
+    if (!this.state.rederive.includes(source)) this.state.rederive.push(source);
   }
 
   /** Starts a re-derive pass: retired keys met from here on are the ones live files hold. */
@@ -248,20 +254,22 @@ export class Ledger {
   }
 
   /**
-   * Ends a re-derive pass. A complete one (every live deduped file read) clears the flag and keeps
-   * only the retired keys some live file held (R46); an incomplete one leaves both for next time.
+   * Ends a re-derive pass of `source`. A complete one (every live file of it read) clears its flag
+   * and keeps only its retired keys some live file held (R46); an incomplete one leaves both for
+   * next time. Other sources' flags and retired keys are never touched.
    */
-  settleRederive(complete: boolean): void {
+  settleRederive(complete: boolean, source: Source = 'claude'): void {
     if (!complete) return;
-    this.state.rederive = false;
-    for (const [id, keys] of Object.entries(this.state.retired)) {
-      const kept = hashesOf(keys).filter((h) => this.retiredHits.has(h));
-      this.release(id, keys);
+    this.state.rederive = this.state.rederive.filter((s) => s !== source);
+    for (const [id, r] of Object.entries(this.state.retired)) {
+      if (r.source !== source) continue;
+      const kept = hashesOf(r.keys).filter((h) => this.retiredHits.has(h));
+      this.release(id, r.keys);
       if (kept.length === 0) {
         delete this.state.retired[id];
         continue;
       }
-      this.state.retired[id] = packHashes(kept);
+      this.state.retired[id] = { source, keys: packHashes(kept) };
       this.claim(id, kept);
     }
     this.retiredHits.clear();
@@ -290,7 +298,7 @@ export class Ledger {
     const retired = this.state.retired[fileId];
     delete this.state.tombstones[fileId];
     delete this.state.retired[fileId];
-    const previousKeys = entry?.ownedKeys ?? tombstone?.ownedKeys ?? retired ?? '';
+    const previousKeys = entry?.ownedKeys ?? tombstone?.ownedKeys ?? retired?.keys ?? '';
     this.release(fileId, previousKeys);
     const ownedNow = new Set(owned);
     const next: FileEntry = {
@@ -346,6 +354,7 @@ export class Ledger {
     delete this.state.files[fileId];
     this.byFileKey.delete(fileKeyOf(fileId));
     this.state.tombstones[fileId] = {
+      source: entry.source,
       detectedAt: now,
       ownedKeys: entry.ownedKeys,
       ackedHash: entry.ackedHash,
@@ -363,11 +372,12 @@ export class Ledger {
       if (now - t.detectedAt < TOMBSTONE_MS) continue;
       delete this.state.tombstones[id];
       if (t.ownedKeys === '') continue;
-      this.state.retired[id] = Buffer.concat([
-        Buffer.from(this.state.retired[id] ?? '', 'base64'),
+      const keys = Buffer.concat([
+        Buffer.from(this.state.retired[id]?.keys ?? '', 'base64'),
         Buffer.from(t.ownedKeys, 'base64'),
       ]).toString('base64');
-      this.markRederive();
+      this.state.retired[id] = { source: t.source, keys };
+      this.markRederive(t.source);
     }
   }
 

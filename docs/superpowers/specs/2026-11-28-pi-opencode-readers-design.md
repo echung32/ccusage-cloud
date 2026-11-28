@@ -110,8 +110,11 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
   cacheRead, cacheWrite)`. *Builder-check call:* on the user's data all 333 replies have a
   unique `responseId`. The ledger's ownership code (today
   gated on `source === 'claude'`) applies to every **deduped source**: `claude` and `pi`. Keys are
-  namespaced by the prefix, so the two never collide. The re-derive pass (R47) covers the files of
-  every deduped source. Same-key replies within one read merge by max, as for Claude.
+  namespaced by the prefix, so the two never collide. Re-derive state (R47) is per deduped
+  source: the pending flag, tombstones and retired keys each carry their source (ledgers saved
+  before this have only Claude's), and a scan re-derives each pending source it reads, over that
+  source's files only; `--source pi` or `--source claude` settles its own (final review I2).
+  Same-key replies within one read merge by max, as for Claude.
 
 ### OpenCode reader (`cli/src/usage/opencode.ts`)
 

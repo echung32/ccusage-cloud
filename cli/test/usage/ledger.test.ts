@@ -251,6 +251,99 @@ describe('Ledger', () => {
     expect(sum(l)).toBe(11);
   });
 
+  it('I2: re-derive state is per deduped source; settling one keeps the other pending with its retired keys', () => {
+    const l = new Ledger();
+    l.useRedactMode(false);
+    const key = 'pi:resp_1:1';
+    put(l, 'C', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    put(l, 'pi:P', [rec({ source: 'pi', dedupeKey: key, tokens: { output: 10 } })], 'pi');
+    l.dropFile('C', 0);
+    l.dropFile('pi:P', 0);
+    l.expireTombstones(TOMBSTONE_MS); // both retired, each under its own source
+    expect(l.rederivePending('claude')).toBe(true);
+    expect(l.rederivePending('pi')).toBe(true);
+    // A complete Pi pass where no live Pi file holds the key drops only Pi's retired key.
+    l.beginRederive();
+    l.settleRederive(true, 'pi');
+    expect(l.rederivePending('pi')).toBe(false);
+    expect(l.rederivePending('claude')).toBe(true);
+    expect(l.rederivePending()).toBe(true);
+    put(l, 'pi:Q', [rec({ source: 'pi', dedupeKey: key, tokens: { output: 10 } })], 'pi');
+    put(l, 'D', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(10); // Pi's copy counts; Claude's stays suppressed by the retired C
+    // Both survive a save and load.
+    const path = join(dir, 'per-source.json');
+    l.save(path);
+    const back = Ledger.load(path);
+    expect(back.rederivePending('claude')).toBe(true);
+    expect(back.rederivePending('pi')).toBe(false);
+    put(back, 'E', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(back.file('E')!.billed).toBe(0);
+    back.markRederive('pi');
+    back.beginRederive();
+    back.settleRederive(true); // Claude's (the default source)
+    expect(back.rederivePending('claude')).toBe(false);
+    expect(back.rederivePending('pi')).toBe(true);
+  });
+
+  it('I2: a Pi tombstone and its retired keys keep their source across save and load', () => {
+    const l = new Ledger();
+    l.useRedactMode(false);
+    const key = 'pi:resp_1:1';
+    put(l, 'pi:P', [rec({ source: 'pi', dedupeKey: key, tokens: { output: 10 } })], 'pi');
+    put(l, 'pi:R', [rec({ source: 'pi', dedupeKey: 'pi:resp_2:1', tokens: { output: 10 } })], 'pi');
+    l.dropFile('pi:P', TOMBSTONE_MS);
+    l.dropFile('pi:R', 0);
+    l.expireTombstones(TOMBSTONE_MS); // R retires; P stays tombstoned
+    const path = join(dir, 'pi-tomb.json');
+    l.save(path);
+    const back = Ledger.load(path);
+    expect(back.rederivePending('pi')).toBe(true);
+    expect(back.rederivePending('claude')).toBe(false);
+    back.expireTombstones(3 * TOMBSTONE_MS); // P retires now, under Pi
+    back.beginRederive();
+    back.settleRederive(true, 'claude');
+    expect(back.rederivePending('pi')).toBe(true);
+    put(back, 'pi:Q', [rec({ source: 'pi', dedupeKey: key, tokens: { output: 10 } }), rec({ source: 'pi', dedupeKey: 'pi:resp_2:1', tokens: { output: 1 } })], 'pi');
+    expect(sum(back)).toBe(0); // a Claude pass never touches Pi's retired keys
+    back.save(path);
+    expect(readFileSync(path, 'utf8')).toContain('"pi"');
+  });
+
+  it('I2: a ledger saved before per-source state loads it as Claude', () => {
+    const acked = '0123456789abcdef';
+    const keys = Buffer.from(createHash('sha256').update('k').digest().subarray(0, 8)).toString('base64');
+    const path = join(dir, 'old.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        redact: false,
+        nextSeq: 2,
+        dirs: [],
+        files: {},
+        tombstones: { '/p/t.jsonl': [0, keys, acked, 0] },
+        retired: { '/p/r.jsonl': keys },
+        rederive: 1,
+      }),
+    );
+    const l = Ledger.load(path);
+    expect(existsSync(`${path}.bak`)).toBe(false);
+    expect(l.rederivePending('claude')).toBe(true);
+    expect(l.rederivePending('pi')).toBe(false);
+    put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(0);
+    l.expireTombstones(TOMBSTONE_MS);
+    l.beginRederive();
+    l.settleRederive(true, 'pi'); // not Claude's: the old keys stay
+    put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(0);
+    l.beginRederive();
+    l.settleRederive(true, 'claude');
+    put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(10);
+  });
+
   it('R46: an ownerless or Codex tombstone just expires', () => {
     const l = new Ledger();
     l.replaceFile('/p/a.jsonl', { source: 'claude', path: '/p/a.jsonl', records: [], cursor: CURSOR });
@@ -571,6 +664,12 @@ describe('Ledger', () => {
       ['I1: a fork cutoff without its boundary', ledger({ ...good, source: 'opencode', buckets: {}, opencodeFork: [1] })],
       ['I1: a compact fork cutoff on a claude entry', ledger([...compact, 0, ['b', 1]])],
       ['I1: a compact fork cutoff with a bad pending flag', ledger(['opencode', ...compact.slice(1), 2, ['b', 1]])],
+      ['I2: a re-derive list with a source that is not deduped', ledger(good, { rederive: ['codex'] })],
+      ['I2: an empty re-derive list', ledger(good, { rederive: [] })],
+      ['I2: a re-derive list with a repeated source', ledger(good, { rederive: ['pi', 'pi'] })],
+      ['I2: a tombstone of an unknown source', JSON.stringify({ version: 1, redact: false, nextSeq: 1, dirs: [], files: {}, tombstones: { '/p/t.jsonl': [0, '', acked, 0, 'warp'] } })],
+      ['I2: retired keys of an unknown source', ledger(good, { retired: { '/p/r.jsonl': ['warp', 'AAAAAAAAAAA='] } })],
+      ['I2: retired keys of a source that is not deduped', ledger(good, { retired: { '/p/r.jsonl': ['codex', 'AAAAAAAAAAA='] } })],
       ['R46: retired keys under an unknown redaction mode', JSON.stringify({ version: 1, redact: null, nextSeq: 0, dirs: [], files: {}, tombstones: {}, retired: { '/p/r.jsonl': 'AAAAAAAAAAA=' } })],
     ];
     it.each([
@@ -580,6 +679,9 @@ describe('Ledger', () => {
       ['a live pi entry', ledger(piGood)],
       ['a live pi entry that owns keys', ledger({ ...piGood, ownedKeys: 'AAAAAAAAAAA=' })],
       ['a live opencode entry', ledger({ ...piGood, source: 'opencode', buckets: { [key.replace('claude', 'opencode')]: [0, 0, 0, 0, 1, 0, 1] } })],
+      ['I2: an old re-derive flag', ledger(good, { rederive: 1 })],
+      ['I2: a per-source re-derive list', ledger(good, { rederive: ['claude', 'pi'] })],
+      ['I2: Pi retired keys and a Pi tombstone', ledger(good, { retired: { 'pi:/p/r.jsonl': ['pi', 'AAAAAAAAAAA='] }, tombstones: { 'pi:/p/t.jsonl': [0, '', acked, 0, 'pi'] } })],
       ['I1: a live opencode entry with a fork cutoff', ledger({ ...good, source: 'opencode', buckets: {}, opencodeFork: ['b', 1] })],
       ['I1: a compact opencode entry with a fork cutoff', ledger(['opencode', ...compact.slice(1), 1, ['b', 1]])],
     ])('control: %s loads', (_name, text) => {
