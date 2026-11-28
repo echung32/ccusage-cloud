@@ -7,6 +7,7 @@ import {
   codexRoots,
   defaultZstd,
   listLogFiles,
+  piRoots,
   readLines,
   type BeginRead,
   type FileCursor,
@@ -14,13 +15,14 @@ import {
   type ZstdFn,
 } from './files.js';
 import type { Ledger } from './ledger.js';
-import { ALL_SOURCES, type Source, type UsageRecord } from './types.js';
+import { createPiParser, piSessionId } from './pi.js';
+import { ALL_SOURCES, DEDUPED_SOURCES, type Source, type UsageRecord } from './types.js';
 
 export interface ScanOptions {
   env?: NodeJS.ProcessEnv;
   home?: string;
   redact: boolean;
-  /** The sources to read (`--source`, R44); the other source's logs are not even listed. Default: both. */
+  /** The sources to read (`--source`, R44); the other sources' logs are not even listed. Default: all. */
   sources?: readonly Source[];
   /** Omitted: use `zlib.zstdDecompressSync` when this Node has it. null: treat zstd as unsupported. */
   zstd?: ZstdFn | null;
@@ -174,7 +176,9 @@ function prepare(ledger: Ledger, target: Target, pass: Pass, forceFull: boolean)
   const stored = entry?.codexState;
   const resumable = isCodexState(stored) ? stored : null;
   // A compacted entry has no buckets to append to, and a Codex append needs usable parser state.
-  const appendable = entry?.buckets != null && (source !== 'codex' || resumable !== null);
+  // A Pi file is always read whole, so its parser sees the header that sets the cwd.
+  const appendable =
+    entry?.buckets != null && source !== 'pi' && (source !== 'codex' || resumable !== null);
 
   // Lines are parsed as they are read, so only the records are held (I7).
   let records: UsageRecord[] = [];
@@ -186,6 +190,12 @@ function prepare(ledger: Ledger, target: Target, pass: Pass, forceFull: boolean)
       codexState = state;
       return (line) => {
         for (const r of parseCodexLine(line, state)) out.push(r);
+      };
+    }
+    if (source === 'pi') {
+      const parse = createPiParser(piSessionId(path));
+      return (line) => {
+        for (const r of parse(line)) out.push(r);
       };
     }
     return (line) => {
@@ -221,11 +231,12 @@ function prepare(ledger: Ledger, target: Target, pass: Pass, forceFull: boolean)
   return { target, kind: read.kind, records, cursor, codexState, switching };
 }
 
-/** Applies a prepared read. Returns whether Claude ownership must now be re-derived (R47). */
+/** Applies a prepared read. Returns whether deduped ownership must now be re-derived (R47). */
 function apply(ledger: Ledger, p: Prepared, result: ScanResult): boolean {
   const { source, fileId, path } = p.target;
+  const deduped = DEDUPED_SOURCES.has(source);
   // A file seen earlier than a key's current owner should own it.
-  let rederive = source === 'claude' && ledger.laterOwners(fileId, p.records).length > 0;
+  let rederive = deduped && ledger.laterOwners(fileId, p.records).length > 0;
   if (p.kind === 'append') {
     result.malformedRecords += ledger.appendFile(fileId, p).malformed;
     return rederive;
@@ -233,29 +244,31 @@ function apply(ledger: Ledger, p: Prepared, result: ScanResult): boolean {
   // Another copy of a rollout that bills less is an older prefix: keep what we have.
   const applied = ledger.replaceFile(fileId, { source, path, ...p }, p.switching);
   result.malformedRecords += applied.malformed;
-  if (applied.released && source === 'claude') rederive = true;
+  if (applied.released && deduped) rederive = true;
   return rederive;
 }
 
 /**
- * Re-derives the ownership of every Claude file when it is pending (R47): a key was released or
- * claimed out of order, or a tombstone expired, in this scan or an earlier one. Every Claude file
- * is read whole: each listed one, and each other live entry at its last path (one under a root
- * this scan leaves out). The readable ones let go of their keys and are applied in seq order.
+ * Re-derives the ownership of every deduped file (Claude and Pi together) when it is pending
+ * (R47): a key was released or claimed out of order, or a tombstone expired, in this scan or an
+ * earlier one. Every deduped file is read whole: each listed one, and each other live entry at its
+ * last path (one under a root this scan leaves out). The readable ones let go of their keys and
+ * are applied in seq order, so first-wins holds across sources.
  * - A file that can't be read keeps its flag, buckets and keys, and the pass is incomplete; so is
- *   one where a Claude directory couldn't be listed. An incomplete pass repeats on the next scan.
+ *   one where a deduped source's directory couldn't be listed. An incomplete pass repeats on the
+ *   next scan.
  * - An entry whose file is gone is not read: the server keeps its rows, so it keeps its keys.
  * - A complete pass also drops the retired keys no live file holds (R46).
  */
 function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass: Pass): void {
   if (!ledger.rederivePending()) return;
   const { opts, result } = pass;
-  const all = targets.filter((t) => t.source === 'claude');
+  const all = targets.filter((t) => DEDUPED_SOURCES.has(t.source));
   const listed = new Set(all.map((t) => t.fileId));
   for (const id of ledger.fileIds()) {
     const entry = ledger.file(id)!;
-    if (entry.source === 'claude' && !listed.has(id) && !isGone(entry.path)) {
-      all.push({ source: 'claude', fileId: id, path: entry.path });
+    if (DEDUPED_SOURCES.has(entry.source) && !listed.has(id) && !isGone(entry.path)) {
+      all.push({ source: entry.source, fileId: id, path: entry.path });
     }
   }
   for (const t of all) ledger.markNeedsFullRead(t.fileId);
@@ -281,12 +294,18 @@ function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass:
   ledger.settleRederive(complete);
 }
 
+/** Pi's `subagent-artifacts/` directories are not read (a non-goal of the spec). */
+function isPiSubagentArtifact(path: string): boolean {
+  return path.split(/[\\/]/).includes('subagent-artifacts');
+}
+
 /**
- * Reads new lines from every Claude and Codex log into the ledger, in first-sight order.
+ * Reads new lines from every Claude, Codex and Pi log into the ledger, in first-sight order.
  * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
- * - When Claude ownership changed (a key released or claimed out of order, or a tombstone
- *   expiring), every Claude file is re-derived in one pass after the main pass; a pass that
- *   couldn't read them all repeats on the next scan.
+ * - When deduped ownership changed (a key released or claimed out of order, or a tombstone
+ *   expiring), every Claude and Pi file is re-derived in one pass after the main pass; a pass that
+ *   couldn't read them all repeats on the next scan, and so does one this scan's `sources` keeps
+ *   from reading every deduped source.
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
  * - Acknowledged files unchanged for 7 days are compacted.
  * - `dropGone: false` and `compact: false` turn those two off.
@@ -311,6 +330,11 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
     ...(sources.has('codex')
       ? codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null)
       : []),
+    ...(sources.has('pi')
+      ? listLogFiles(piRoots(opts.env, opts.home), ['.jsonl'], listFailed)
+          .filter((path) => !isPiSubagentArtifact(path))
+          .map((path): Target => ({ source: 'pi', fileId: path, path }))
+      : []),
   ];
   for (const t of [...targets].sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
     ledger.discover(t.fileId, t.source, t.path);
@@ -325,8 +349,8 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  // Without Claude in this scan, a pending re-derive waits for one that reads it.
-  if (sources.has('claude')) rederive(ledger, targets, listFailed, pass);
+  // Without every deduped source in this scan, a pending re-derive waits for one that reads them all.
+  if ([...DEDUPED_SOURCES].every((s) => sources.has(s))) rederive(ledger, targets, listFailed, pass);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,

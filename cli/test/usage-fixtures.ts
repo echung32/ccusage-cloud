@@ -2,8 +2,12 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** Test log roots: pass `env` to ScanOptions, or stub these variables for the CLI. */
-export function logEnv(home: string): { CLAUDE_CONFIG_DIR: string; CODEX_HOME: string } {
-  return { CLAUDE_CONFIG_DIR: join(home, '.claude'), CODEX_HOME: join(home, '.codex') };
+export function logEnv(home: string): { CLAUDE_CONFIG_DIR: string; CODEX_HOME: string; PI_CODING_AGENT_DIR: string } {
+  return {
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+    CODEX_HOME: join(home, '.codex'),
+    PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+  };
 }
 
 export interface ClaudeFileOpts {
@@ -81,7 +85,47 @@ export function writeCodexFile(home: string, o: { turns: number; cwd?: string; e
   return path;
 }
 
-export type WireBucket = Record<string, unknown> & {
+export interface PiFileOpts {
+  cwd?: string;
+  /** One assistant reply each; `ts` is the reply's time in ms. */
+  replies: Array<{ responseId?: string; ts: number; output?: number }>;
+  /** Write the `session` header line first (default true). */
+  header?: boolean;
+  /** End the last line with a newline (default true). */
+  trailingNewline?: boolean;
+}
+
+/** Writes a Pi session with one assistant reply per entry, under `<home>/.pi/agent/sessions/--<cwd>--/`. */
+export function writePiFile(home: string, name: string, o: PiFileOpts): string {
+  const cwd = o.cwd ?? '/w/repo';
+  const dir = join(home, '.pi', 'agent', 'sessions', `--${cwd.replace(/^[/\\]+/, '').replace(/[/\\:]/g, '-')}--`);
+  mkdirSync(dir, { recursive: true });
+  const lines: string[] = [];
+  if (o.header !== false) {
+    const started = new Date(o.replies[0]?.ts ?? 0).toISOString();
+    lines.push(JSON.stringify({ type: 'session', version: 3, id: name, timestamp: started, cwd }));
+  }
+  for (const r of o.replies) {
+    lines.push(
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(r.ts).toISOString(),
+        message: {
+          role: 'assistant',
+          model: 'pi-model',
+          ...(r.responseId === undefined ? {} : { responseId: r.responseId }),
+          timestamp: r.ts,
+          usage: { input: 1, output: r.output ?? 10, cacheRead: 0, cacheWrite: 0 },
+        },
+      }),
+    );
+  }
+  const path = join(dir, `${name}.jsonl`);
+  writeFileSync(path, lines.join('\n') + (o.trailingNewline === false ? '' : '\n'));
+  return path;
+}
+
+export type WireBucket =Record<string, unknown> & {
   hour: string;
   sessionId: string;
   model: string;

@@ -71,6 +71,7 @@ describe('standalone bundle', () => {
         XDG_CONFIG_HOME: xdg,
         CLAUDE_CONFIG_DIR: join(tempDir, 'claude'),
         CODEX_HOME: join(tempDir, 'codex'),
+        PI_CODING_AGENT_DIR: join(tempDir, 'pi'),
         CCUSAGE_CLOUD_NO_SELF_UPDATE: '1',
       };
       // Async, so this process's server can answer while the CLI runs.

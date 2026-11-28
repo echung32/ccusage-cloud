@@ -3,7 +3,7 @@ import { basename, dirname, join } from 'node:path';
 import { isCodexState, type CodexState } from './codex.js';
 import type { FileCursor } from './files.js';
 import { isObject } from './parse-helpers.js';
-import { ALL_SOURCES, ZERO_TOTALS, type Source, type TokenTotals, type UsageBucket } from './types.js';
+import { ALL_SOURCES, DEDUPED_SOURCES, ZERO_TOTALS, type Source, type TokenTotals, type UsageBucket } from './types.js';
 
 export const CHANNELS = Object.keys(ZERO_TOTALS) as (keyof TokenTotals)[];
 /** Channels that are billed separately; `reasoning` is already inside `output`. */
@@ -283,7 +283,7 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
       entry.codexState = f['codexState'];
     }
   }
-  if (entry.ownedKeys && entry.source !== 'claude') invalid();
+  if (entry.ownedKeys && !DEDUPED_SOURCES.has(entry.source)) invalid();
   if (entry.preferPath !== undefined && entry.source !== 'codex') invalid();
   return entry;
 }

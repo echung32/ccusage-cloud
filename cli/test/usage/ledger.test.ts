@@ -500,6 +500,7 @@ describe('Ledger', () => {
       ['R17: a base64 cursor head', ledger({ ...good, cursor: [10, 1, 10, 'eyJ0eXBlIjoiYXNzaXN0YW50In0='] })],
       ['a tombstone without its seq', JSON.stringify({ version: 1, redact: false, nextSeq: 1, dirs: [], files: {}, tombstones: { '/p/t.jsonl': [0, ''] } })],
       ['preferPath on a claude entry', ledger({ ...good, preferPath: 0 })],
+      ['ownedKeys on a codex entry', ledger({ ...codexGood, ownedKeys: 'AAAAAAAAAAA=' })],
       ['R47: a re-derive flag that is not 1', ledger(good, { rederive: [['/p']] })],
       ['R46: retired keys that are not whole hashes', ledger(good, { retired: { '/p/r.jsonl': 'AAAA' } })],
       ['R46: empty retired keys', ledger(good, { retired: { '/p/r.jsonl': '' } })],
@@ -511,6 +512,7 @@ describe('Ledger', () => {
       ['a live codex entry', ledger(codexGood)],
       ['a compact entry', ledger(compact)],
       ['a live pi entry', ledger(piGood)],
+      ['a live pi entry that owns keys', ledger({ ...piGood, ownedKeys: 'AAAAAAAAAAA=' })],
       ['a live opencode entry', ledger({ ...piGood, source: 'opencode', buckets: { [key.replace('claude', 'opencode')]: [0, 0, 0, 0, 1, 0, 1] } })],
     ])('control: %s loads', (_name, text) => {
       const path = join(dir, 'ledger.json');

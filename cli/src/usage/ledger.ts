@@ -18,7 +18,7 @@ import {
   type LedgerState,
 } from './ledger-store.js';
 import { encodeProjectPath, legacyIdsFor } from './project.js';
-import { ZERO_TOTALS, type Source, type UsageBucket, type UsageRecord } from './types.js';
+import { DEDUPED_SOURCES, ZERO_TOTALS, type Source, type UsageBucket, type UsageRecord } from './types.js';
 
 export { bucketKey, type FileBucket, type FileEntry };
 
@@ -107,7 +107,7 @@ function addBucket(into: Record<string, FileBucket>, key: string, b: FileBucket)
 
 export class Ledger {
   private state: LedgerState = emptyState();
-  /** Claude dedupe key hash → owning file id, live, tombstoned or retired. */
+  /** Dedupe key hash (of a deduped source: Claude, Pi) → owning file id, live, tombstoned or retired. */
   private owners = new Map<string, string>();
   /** fileKey → file id, for live entries. */
   private byFileKey = new Map<string, string>();
@@ -157,7 +157,7 @@ export class Ledger {
     return this.state.files[fileId]?.seq ?? Number.POSITIVE_INFINITY;
   }
 
-  /** Whether `fileId` already owns this Claude dedupe key from an earlier read. */
+  /** Whether `fileId` already owns this dedupe key from an earlier read. */
   ownsKey(fileId: string, dedupeKey: string): boolean {
     return this.owners.get(hashKey(dedupeKey)) === fileId;
   }
@@ -208,7 +208,7 @@ export class Ledger {
     const seq = this.seqOf(fileId);
     const out = new Set<string>();
     for (const r of records) {
-      if (r.source !== 'claude' || r.dedupeKey === null) continue;
+      if (!DEDUPED_SOURCES.has(r.source) || r.dedupeKey === null) continue;
       const owner = this.owners.get(hashKey(r.dedupeKey));
       if (owner === undefined || owner === fileId) continue;
       const live = this.state.files[owner];
@@ -217,12 +217,12 @@ export class Ledger {
     return [...out];
   }
 
-  /** Whether a re-derive of every Claude file's ownership is pending (R47), persisted across scans. */
+  /** Whether a re-derive of every deduped file's ownership is pending (R47), persisted across scans. */
   rederivePending(): boolean {
     return this.state.rederive;
   }
 
-  /** Any change to Claude ownership re-derives all of it: releases and late claims are rare (R47). */
+  /** Any change to deduped ownership re-derives all of it: releases and late claims are rare (R47). */
   markRederive(): void {
     this.state.rederive = true;
   }
@@ -233,7 +233,7 @@ export class Ledger {
   }
 
   /**
-   * Ends a re-derive pass. A complete one (every live Claude file read) clears the flag and keeps
+   * Ends a re-derive pass. A complete one (every live deduped file read) clears the flag and keeps
    * only the retired keys some live file held (R46); an incomplete one leaves both for next time.
    */
   settleRederive(complete: boolean): void {
@@ -503,8 +503,8 @@ export class Ledger {
   /**
    * Adds records to a copy of `base`, keyed by the raw encoded project.
    * - A record whose time can't be bucketed is skipped and counted as malformed.
-   * - Claude records sharing a dedupe key within this read are merged by the max of each channel
-   *   (streamed blocks of one message).
+   * - Deduped records sharing a dedupe key within this read are merged by the max of each channel
+   *   (Claude streams one message as several blocks).
    * - A key owned by another file, live, tombstoned or retired, is skipped entirely. With
    *   `selfFree`, keys this file owns count as free, since a whole-file read re-derives them.
    */
@@ -523,7 +523,7 @@ export class Ledger {
         malformed++;
         continue;
       }
-      if (record.source !== 'claude' || record.dedupeKey === null) {
+      if (!DEDUPED_SOURCES.has(record.source) || record.dedupeKey === null) {
         toCredit.push(record);
         continue;
       }

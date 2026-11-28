@@ -13,7 +13,7 @@ import {
   type SyncOpts,
 } from '../src/sync';
 import type { UsageBucket } from '../src/usage/types';
-import { COLD_MS, Ledger } from '../src/usage/ledger';
+import { COLD_MS, fileKeyOf, Ledger } from '../src/usage/ledger';
 import { scanAll } from '../src/usage/scan';
 import type { DirtyFile } from '../src/usage/ledger';
 import {
@@ -23,6 +23,7 @@ import {
   SimServer,
   writeClaudeFile,
   writeCodexFile,
+  writePiFile,
   type WireFile,
 } from './usage-fixtures';
 
@@ -690,6 +691,58 @@ describe('syncUsage', () => {
     expect(rec.bodies[0]!.files[0]!.buckets[0]!.projectPath).toMatch(/^[0-9a-f]{64}$/);
     // The server's hash matches the local hash of the redacted view: nothing to re-send.
     expect(await syncUsage(redacted, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, chunks: 0 });
+  });
+
+  describe('Pi', () => {
+    const T = Date.parse('2026-10-08T11:05:00.000Z');
+    const reply = (responseId: string, ts: number, output: number) => ({ responseId, ts, output });
+
+    it.each([
+      ['a', 'b'],
+      ['b', 'a'],
+    ] as const)('a forked reply counts once, under the earlier-discovered file (%s seen first)', async (early, late) => {
+      const replies = {
+        a: [reply('resp_1', T, 10), reply('resp_a', T + 60_000, 3)],
+        b: [reply('resp_1', T, 10), reply('resp_b', T + 60_000, 2)],
+      };
+      const own = { a: 3, b: 2 };
+      const rec = recordingFetch();
+      const first = writePiFile(home, early, { replies: replies[early] });
+      await syncUsage(cfg, opts(rec.fetchFn));
+      const second = writePiFile(home, late, { replies: replies[late] });
+      await syncUsage(cfg, opts(rec.fetchFn));
+      const outputOf = (path: string) => rec.server.rowsOf(fileKeyOf(path)).reduce((n, b) => n + Number(b['output']), 0);
+      expect(outputOf(first)).toBe(10 + own[early]);
+      expect(outputOf(second)).toBe(own[late]);
+      expect(rec.server.totalTokens()).toBe(3 + 10 + 3 + 2); // one input token per reply counted
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+    });
+
+    it('uploads a Pi bucket with the session uuid as its legacy id', async () => {
+      const uuid = '01a11b54-501b-7667-a4f2-7c59ee5b6f82';
+      writePiFile(home, `2026-10-08T11-44-32-796Z_${uuid}`, { cwd: '/w/repo', replies: [reply('resp_1', T, 10)] });
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      const files = rec.bodies[0]!.files;
+      expect(files.map((f) => f.source)).toEqual(['pi']);
+      expect(files[0]!.buckets).toEqual([
+        {
+          hour: '2026-10-08T11',
+          sessionId: uuid,
+          model: 'pi-model',
+          speed: 'standard',
+          projectPath: '-w-repo',
+          input: 1,
+          cacheRead: 0,
+          cacheWrite5m: 0,
+          cacheWrite1h: 0,
+          output: 10,
+          reasoning: 0,
+          requests: 1,
+          legacyIds: [uuid],
+        },
+      ]);
+    });
   });
 });
 

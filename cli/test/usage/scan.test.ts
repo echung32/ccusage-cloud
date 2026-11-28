@@ -7,6 +7,7 @@ import { redactPath } from '../../src/redact.js';
 import { fileKeyOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
 import { scanAll, type ScanOptions } from '../../src/usage/scan.js';
 import type { UsageBucket } from '../../src/usage/types.js';
+import { writePiFile } from '../usage-fixtures.js';
 
 const canChmod = process.platform !== 'win32' && process.getuid?.() !== 0;
 const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer }).zstdCompressSync;
@@ -899,5 +900,146 @@ describe('scanAll', () => {
     expect(result).toEqual({ filesRead: 2, filesSkipped: 1, zstdSkipped: 0, malformedRecords: 0 });
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain('bad frame');
+  });
+});
+
+describe('scanAll: Pi', () => {
+  const T = Date.parse('2026-10-08T11:05:00.000Z');
+  const reply = (responseId: string, ts: number, output: number) => ({ responseId, ts, output });
+  const piSessions = () => join(home, '.pi', 'agent', 'sessions');
+
+  it('C2: a deleted owner keeps its fork copy suppressed, and the usage still counts once after expiry (R46)', () => {
+    const a = writePiFile(home, 'a', { replies: [reply('resp_1', T, 10), reply('resp_a', T + 60_000, 3)] });
+    const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10), reply('resp_b', T + 120_000, 2)] });
+    const now = Date.parse('2026-11-01T00:00:00Z');
+    const totals = { input: 3, output: 15, requests: 3 };
+    const l = new Ledger();
+    expect(sync(l, { ...opts, now })).toEqual(totals);
+    unlinkSync(a);
+    expect(sync(l, { ...opts, now })).toEqual(totals);
+    expect(l.file(a)).toBeUndefined();
+    // Rewritten, so read whole again: the deleted owner still holds resp_1.
+    writePiFile(home, 'b', { replies: [reply('resp_b', T + 120_000, 2), reply('resp_1', T, 10)] });
+    expect(scanAll(l, { ...opts, now: now + TOMBSTONE_MS - 1 }).filesRead).toBe(1);
+    upload(l);
+    expect(serverTotals()).toEqual(totals);
+    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2);
+    // Once the tombstone expires, the server's rows of the deleted owner stay the single count.
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual(totals);
+    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2);
+    expect(l.rederivePending()).toBe(false);
+  });
+
+  it('C3: rewriting the owner without the reply lets the fork copy take it over', () => {
+    const a = writePiFile(home, 'a', { replies: [reply('resp_1', T, 10)] });
+    const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10), reply('resp_b', T + 60_000, 2)] });
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
+    writePiFile(home, 'a', { replies: [reply('resp_y', T + 120_000, 1)] });
+    expect(sync(l)).toEqual({ input: 3, output: 13, requests: 3 });
+    expect(l.ownsKey(b, `pi:resp_1:${T}`)).toBe(true);
+    expect(l.ownsKey(a, `pi:resp_1:${T}`)).toBe(false);
+    expect(l.rederivePending()).toBe(false);
+  });
+
+  it('a Claude key and a Pi key with the same raw string never suppress each other', () => {
+    // Claude's key is `${message.id}:${requestId}`: here `resp_1:${T}`, Pi's raw key for resp_1.
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: new Date(T).toISOString(),
+      sessionId: 'sess-1',
+      cwd: '/Users/x/repo',
+      requestId: String(T),
+      message: { id: 'resp_1', model: 'claude-x', usage: { input_tokens: 1, output_tokens: 7 } },
+    });
+    const claude = join(claudeDir(), 'a.jsonl');
+    writeFileSync(claude, `${line}\n`);
+    const pi = writePiFile(home, 'z', { replies: [reply('resp_1', T, 10)] });
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 2, output: 17, requests: 2 });
+    expect(l.ownsKey(claude, `resp_1:${T}`)).toBe(true);
+    expect(l.ownsKey(pi, `pi:resp_1:${T}`)).toBe(true);
+    expect(sync(l)).toEqual({ input: 2, output: 17, requests: 2 });
+  });
+
+  it('Review Focus 3: a last reply without its newline counts once, after the newline arrives', () => {
+    const f = writePiFile(home, 's', {
+      replies: [reply('resp_1', T, 10), reply('resp_2', T + 60_000, 20)],
+      trailingNewline: false,
+    });
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    appendFileSync(f, '\n');
+    expect(sync(l)).toEqual({ input: 2, output: 30, requests: 2 });
+    expect(scanAll(l, opts).filesRead).toBe(0);
+    expect(sync(l)).toEqual({ input: 2, output: 30, requests: 2 });
+  });
+
+  it('a changed Pi file is re-read whole, so a new reply keeps the header’s cwd', () => {
+    const first = reply('resp_1', T, 10);
+    const f = writePiFile(home, 's', { cwd: '/w/app', replies: [first] });
+    const l = new Ledger();
+    scanAll(l, opts);
+    // Grown with the same head: Claude would append, a Pi file is read whole.
+    writePiFile(home, 's', { cwd: '/w/app', replies: [first, reply('resp_2', T + 3_600_000, 5)] });
+    scanAll(l, opts);
+    const fresh = new Ledger();
+    scanAll(fresh, opts);
+    expect(sortedFiles(l)).toEqual(sortedFiles(fresh));
+    const buckets = l.dirtyFiles().flatMap((x) => x.buckets);
+    expect(buckets).toHaveLength(2);
+    expect(buckets.every((b) => b.projectPath === '-w-app')).toBe(true);
+    expect(l.file(f)!.codexState).toBeUndefined();
+  });
+
+  it('--source pi reads only Pi files, and a pending re-derive waits for a scan that reads Claude too', () => {
+    writeFileSync(join(claudeDir(), 'c.jsonl'), `${claudeLine('c', 5)}\n`);
+    const a = writePiFile(home, 'a', { replies: [reply('resp_x', T, 1)] });
+    const b = writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+    const piOnly: ScanOptions = { ...opts, sources: ['pi'] };
+    const l = new Ledger();
+    expect(scanAll(l, piOnly).filesRead).toBe(2);
+    expect(l.fileIds().sort()).toEqual([a, b].sort());
+    upload(l);
+    // The earlier file gets a copy of b's reply: ownership is out of order.
+    writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
+    expect(sync(l, piOnly)).toEqual({ input: 2, output: 11, requests: 2 });
+    expect(l.rederivePending()).toBe(true);
+    expect(l.ownsKey(b, `pi:resp_1:${T}`)).toBe(true);
+    expect(sync(l)).toEqual({ input: 3, output: 16, requests: 3 });
+    expect(l.ownsKey(a, `pi:resp_1:${T}`)).toBe(true);
+    expect(server.get(fileKeyOf(b))).toEqual([]);
+    expect(l.rederivePending()).toBe(false);
+  });
+
+  it.skipIf(!canChmod)('R25: a Pi directory whose listing fails keeps a pending re-derive', () => {
+    const a = writePiFile(home, 'a', { replies: [reply('resp_x', T, 1)] });
+    writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
+    expect(sync(l, { ...opts, sources: ['pi'] })).toEqual({ input: 2, output: 11, requests: 2 });
+    expect(l.rederivePending()).toBe(true);
+    const dir = join(piSessions(), '--w-repo--');
+    chmodSync(dir, 0o000);
+    try {
+      expect(scanAll(l, opts).filesRead).toBe(0); // nothing listed
+      expect(l.rederivePending()).toBe(true);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    expect(l.ownsKey(a, `pi:resp_1:${T}`)).toBe(true);
+    expect(l.rederivePending()).toBe(false);
+  });
+
+  it('skips files under a subagent-artifacts directory', () => {
+    const f = writePiFile(home, 's', { replies: [reply('resp_1', T, 10)] });
+    const nested = join(piSessions(), 'x', 'subagent-artifacts');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'task.jsonl'), readFileSync(f));
+    const l = new Ledger();
+    expect(scanAll(l, opts).filesRead).toBe(1);
+    expect(l.fileIds()).toEqual([f]);
   });
 });
