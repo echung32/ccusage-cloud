@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { secureHeaders } from "hono/secure-headers";
 import * as v from "valibot";
-import type { AppBindings } from "./env";
+import type { AppBindings, Env } from "./env";
 import { deviceAuth } from "./auth";
 import {
   IngestSchema,
@@ -11,6 +11,7 @@ import {
 } from "./schema";
 import { upsertSessions, upsertDaily } from "./db";
 import { ingestUsageFiles, usageState } from "./usage_ingest";
+import { maybeRefreshForModels, refreshPrices } from "./prices";
 import { apiRoutes } from "./api";
 import { readApiRoutes } from "./read_api";
 import { bootstrapRoutes } from "./bootstrap";
@@ -169,12 +170,15 @@ app.post("/ingest/usage", deviceAuth, async (c) => {
     return c.json({ error: "invalid payload" }, 400);
   }
   const { userId, deviceId } = c.var.device;
-  const { files } = await ingestUsageFiles(
+  const { files, models } = await ingestUsageFiles(
     c.env.DB,
     userId,
     deviceId,
     parsed.output.files,
   );
+  // A model the price table doesn't list may be newer than the last daily refresh. The refresh
+  // runs after the response and never throws, so it can't delay or fail the ingest.
+  c.executionCtx.waitUntil(maybeRefreshForModels(c.env.DB, models));
   return c.json({ files });
 });
 
@@ -203,4 +207,13 @@ app.route("/", bootstrapRoutes);
 app.all("/api/*", (c) => c.json({ error: "not found" }, 404));
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
-export default app;
+// The daily cron (wrangler.jsonc `triggers`) refreshes the LiteLLM price table.
+async function scheduled(
+  _controller: ScheduledController,
+  env: Env,
+  _ctx: ExecutionContext,
+): Promise<void> {
+  await refreshPrices(env.DB);
+}
+
+export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env>;

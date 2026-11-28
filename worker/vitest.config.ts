@@ -4,7 +4,7 @@ export default defineWorkersConfig(async () => {
   const migrations = await readD1Migrations('./migrations');
   return {
     test: {
-      setupFiles: ['./test/apply-migrations.ts'],
+      setupFiles: ['./test/apply-migrations.ts', './test/no-network.ts'],
       poolOptions: {
         workers: {
           wrangler: { configPath: './wrangler.jsonc' },
