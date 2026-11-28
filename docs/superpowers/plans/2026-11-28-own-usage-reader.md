@@ -335,6 +335,37 @@ export async function syncUsage(cfg: Config, opts?: SyncOpts): Promise<{ uploade
 
 ### Task 6: Worker storage and `POST /ingest/usage`
 
+> **Amendment R31: this supersedes the `replace` flag of R26 and the fencing of R30; it overrides everything below where they conflict.** The server is the source of truth for what it holds. Uploads are idempotent and order-independent.
+>
+> **Tables**
+> - `usage_hourly` gains `rev INTEGER NOT NULL`, alongside `file_key` from R8.
+> - `usage_files(user_id, device_id, file_key, source, rev, hash TEXT, segs INTEGER, updated_at, PK(user_id, device_id, file_key))`
+> - `usage_file_segments(user_id, device_id, file_key, rev, seg, PK(user_id, device_id, file_key, rev, seg))`
+>
+> **`POST /ingest/usage`**
+> - Body: `{ files: [{ fileKey, source, rev, hash, seg, segs, buckets: [...] }] }`. `seg` runs from 0 to segs−1, `segs` ≥ 1, and an empty file is `segs: 1` with `buckets: []`. The request holds 500 buckets in total.
+> - Per entry:
+>   - If `rev` < stored rev → **rejected**, nothing touched.
+>   - Otherwise:
+>     1. Delete this file's `usage_hourly` rows with `rev` < entry rev, and its segment rows with `rev` < entry rev.
+>     2. Upsert this segment's rows tagged with the entry rev.
+>     3. Insert the `(rev, seg)` segment row.
+>     4. Upsert `usage_files` with `rev`, `hash` and `segs`.
+> - A duplicate or delayed segment at the same rev is a no-op re-upsert. It **never deletes rows of the same rev**.
+> - Use a fixed number of `json_each`-based statements per request in one `db.batch`.
+> - Response: `{ files: [{ fileKey, seg, accepted }] }`.
+>
+> **`GET /ingest/state`** (device-token auth)
+> - Returns `{ files: [{ fileKey, rev, hash, complete }] }` for the device, where `complete` = the count of segment rows at the current rev equals `segs`.
+> - Read queries (Task 8) count only rows whose `rev` equals `usage_files.rev`. During a partial upload, older-rev rows are already gone and the new ones are partial; that transient undercount is accepted.
+>
+> **Tests**
+> - a delayed duplicate of seg 0 after seg 1 → both segments' rows remain;
+> - a lower rev → rejected;
+> - a higher rev with only seg 0 → `complete: false`, and older-rev rows deleted;
+> - an empty-file entry → no rows, `complete: true`;
+> - two files with the same bucket key both count.
+
 > **Amendment R8 (overrides the text below where they conflict).**
 > - `usage_hourly` gains `file_key TEXT NOT NULL`, and the primary key becomes `(user_id, device_id, file_key, hour, session_id, model, speed, project_path)`. Add `CREATE INDEX idx_usage_hourly_file ON usage_hourly(user_id, device_id, file_key)`.
 > - The ingest body is `{ files: [{ fileKey (16 hex), source, buckets: [...] }] }`, capped at 500 buckets total per request.
