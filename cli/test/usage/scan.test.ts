@@ -615,6 +615,25 @@ describe('scanAll', () => {
     expect(b!.legacyIds).toEqual([STEM, `2026/07/24/${STEM}`]);
   });
 
+  it('I4: a repeated identified Codex request counts once, across incremental reads too', () => {
+    const f = join(sessionsDir(), `${STEM}.jsonl`);
+    const record = (responseId: string, minute: number) =>
+      JSON.stringify({
+        timestamp: `2026-07-24T10:0${minute}:00.000Z`,
+        type: 'token_usage_record',
+        payload: { usage: codexUsage(6, 4), response_id: responseId },
+      });
+    const head = codexLines(0);
+    writeFileSync(f, `${head}${record('resp-1', 1)}\n${record('resp-1', 2)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 6, output: 4, requests: 1 });
+    appendFileSync(f, `${record('resp-1', 3)}\n${record('resp-2', 4)}\n`);
+    expect(sync(l)).toEqual({ input: 12, output: 8, requests: 2 });
+    const fresh = new Ledger();
+    scanAll(fresh, opts);
+    expect(sumOf(fresh.dirtyFiles().flatMap((x) => x.buckets))).toEqual({ input: 12, output: 8, requests: 2 });
+  });
+
   it('I2: codex append with missing or unusable state re-reads the whole file', () => {
     const f = join(sessionsDir(), `${STEM}.jsonl`);
     const all = codexLines(3).split('\n');

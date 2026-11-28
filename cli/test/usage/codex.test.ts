@@ -176,6 +176,23 @@ describe('parseCodexLine', () => {
     expect(out[1]).toEqual([]);
   });
 
+  it('I4: a repeated identified request is billed once, also after its state is persisted', () => {
+    const state = initialCodexState();
+    const tokens = (rs: UsageRecord[]) => rs.reduce((n, r) => n + r.tokens.input + r.tokens.cacheRead + r.tokens.output, 0);
+    const first = feed(
+      [sessionMeta({}), turnContext('gpt-x', 1), usageRecord(usage(6, 0, 4), 2, 'resp-1'), usageRecord(usage(6, 0, 4), 3, 'resp-1')],
+      state,
+    ).flat();
+    expect(first).toHaveLength(1);
+    expect(tokens(first)).toBe(10);
+    // An incremental read resumes from the persisted (JSON) state.
+    const resumed = JSON.parse(JSON.stringify(state)) as CodexState;
+    const later = feed([usageRecord(usage(6, 0, 4), 4, 'resp-1'), usageRecord(usage(6, 0, 4), 5, 'resp-2')], resumed).flat();
+    expect(later).toHaveLength(1);
+    expect(later[0]!.dedupeKey).toBe(JSON.stringify(['codex', 'S1', 'resp-2']));
+    expect(tokens(later)).toBe(10);
+  });
+
   it('identified ledger records carry a response-id dedupe key and mute snapshots', () => {
     const state = initialCodexState();
     const out = feed(

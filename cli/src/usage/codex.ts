@@ -81,6 +81,11 @@ function sequenceStartId(timestampMs: number, last: CodexTokenUsage): string {
   return createHash('sha256').update(JSON.stringify([timestampMs, last])).digest('hex').slice(0, 16);
 }
 
+// A repeated identified request is billed once; a short digest keeps the persisted state compact.
+function responseDigest(sessionId: string, responseId: string): string {
+  return createHash('sha256').update(JSON.stringify([sessionId, responseId])).digest('hex').slice(0, 16);
+}
+
 function advanceCodexUsage(previous: CodexTokenUsage | null, last: CodexTokenUsage) {
   return combineCodexUsage(previous, last, 1);
 }
@@ -150,6 +155,8 @@ export interface CodexState {
   lastCumulativeUsage: CodexTokenUsage | null;
   /** Digests of the counter restarts (`[timestampMs, last]`) billed since the last zero reset. */
   seenSequenceStarts: string[];
+  /** Digests of the identified requests (`[sessionId, response_id]`) already billed in this rollout. */
+  seenResponses: string[];
   /** null when no baseline move has been dated yet. */
   latestCumulativeAtMs: number | null;
   /** `token_usage_record` usage since the last cumulative snapshot, one entry per record. */
@@ -171,6 +178,7 @@ export function initialCodexState(): CodexState {
     lastUsageSignature: null,
     lastCumulativeUsage: null,
     seenSequenceStarts: [],
+    seenResponses: [],
     latestCumulativeAtMs: null,
     unreportedRequests: null,
     requestLedgerActive: false,
@@ -255,6 +263,10 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
     if (isForkCopy(state, timestampMs)) return [];
     const responseId = payloadRecord['response_id'];
     if (typeof responseId === 'string' && responseId.length > 0) {
+      // Codex can write the same request twice; only its first record moves the baseline (R48).
+      const digest = responseDigest(state.sessionId, responseId);
+      if (state.seenResponses.includes(digest)) return [];
+      state.seenResponses.push(digest);
       const pending = state.unreportedRequests ?? [];
       state.requestLedgerActive = true;
       for (const request of pending) {
@@ -492,6 +504,7 @@ export function isCodexState(value: unknown): value is CodexState {
   if (!isObject(value)) return false;
   const s = value;
   const starts = s['seenSequenceStarts'];
+  const responses = s['seenResponses'];
   const pending = s['unreportedRequests'];
   return (
     typeof s['sessionId'] === 'string' &&
@@ -503,6 +516,8 @@ export function isCodexState(value: unknown): value is CodexState {
     (s['lastCumulativeUsage'] === null || isStoredUsage(s['lastCumulativeUsage'])) &&
     Array.isArray(starts) &&
     starts.every((x) => typeof x === 'string') &&
+    Array.isArray(responses) &&
+    responses.every((x) => typeof x === 'string') &&
     (s['latestCumulativeAtMs'] === null || isTimeMs(s['latestCumulativeAtMs'])) &&
     (pending === null || (Array.isArray(pending) && pending.every(isStoredRequest))) &&
     typeof s['requestLedgerActive'] === 'boolean' &&
