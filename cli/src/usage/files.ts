@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import * as zlib from 'node:zlib';
@@ -33,8 +33,8 @@ export function piRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()):
 /**
  * OpenCode's database: in the first non-blank `OPENCODE_DATA_DIR` entry, else
  * `$XDG_DATA_HOME/opencode` when that is absolute, else `~/.local/share/opencode`. The file is
- * `opencode.db`, else the first `opencode-*.db` in sorted order; null when there is none or the
- * directory is missing. Throws when the directory exists but can't be listed.
+ * `opencode.db`, else the first `opencode-*.db` in sorted order, counting regular files only (a
+ * directory of either name is passed over); null when there is none or the directory is missing. Throws when the directory exists but can't be listed.
  */
 export function opencodeDbPath(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | null {
   const configured = env.OPENCODE_DATA_DIR?.split(',')
@@ -43,7 +43,7 @@ export function opencodeDbPath(env: NodeJS.ProcessEnv = process.env, home = home
   const xdg = env.XDG_DATA_HOME;
   const dir = configured ?? (xdg && isAbsolute(xdg) ? join(xdg, 'opencode') : join(home, '.local', 'share', 'opencode'));
   const main = join(dir, 'opencode.db');
-  if (existsSync(main)) return main;
+  if (isRegularFile(main)) return main;
   let names: string[];
   try {
     names = readdirSync(dir);
@@ -53,8 +53,21 @@ export function opencodeDbPath(env: NodeJS.ProcessEnv = process.env, home = home
     if (code === 'ENOENT' || code === 'ENOTDIR') return null;
     throw err;
   }
-  const other = names.filter((n) => n.startsWith('opencode-') && n.endsWith('.db')).sort()[0];
-  return other === undefined ? null : join(dir, other);
+  const other = names
+    .filter((n) => n.startsWith('opencode-') && n.endsWith('.db'))
+    .sort()
+    .map((n) => join(dir, n))
+    .find(isRegularFile);
+  return other ?? null;
+}
+
+/** Whether `path` is a regular file (or a link to one). */
+function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 interface Walk {

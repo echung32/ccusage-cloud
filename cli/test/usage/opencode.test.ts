@@ -389,6 +389,15 @@ describe('opencodeDbPath', () => {
     },
   );
 
+  it('accepts only regular files, so a directory named like a database masks nothing', () => {
+    mkdirSync(join(defaultDir(), 'opencode.db'), { recursive: true });
+    mkdirSync(join(defaultDir(), 'opencode-alpha.db'));
+    touch(join(defaultDir(), 'opencode-beta.db'));
+    expect(opencodeDbPath({}, home())).toBe(join(defaultDir(), 'opencode-beta.db'));
+    rmSync(join(defaultDir(), 'opencode-beta.db'));
+    expect(opencodeDbPath({}, home())).toBeNull();
+  });
+
   it('finds the first opencode-*.db when opencode.db is absent', () => {
     touch(join(defaultDir(), 'opencode-zeta.db'));
     touch(join(defaultDir(), 'opencode-beta.db'));
