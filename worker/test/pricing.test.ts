@@ -204,4 +204,13 @@ describe('serialization', () => {
     expect(deserializeRateTable('{"v":1,"m":{"x":{"s":[1]}}}').size).toBe(0);
     expect(deserializeRateTable('null').size).toBe(0);
   });
+
+  it('skips a malformed entry but still loads its valid siblings', () => {
+    const stored = JSON.parse(serializeRateTable(table)) as { v: number; m: Record<string, unknown> };
+    for (const bad of [null, 5, 'x', []]) {
+      const back = deserializeRateTable(JSON.stringify({ ...stored, m: { ...stored.m, broken: bad } }));
+      expect(back.has('broken')).toBe(false);
+      expect(priceGroup(lookupRate(back, 'claude-opus-4-8')!, 'standard', tokens({ input: M })).costUsd).toBeCloseTo(5, 9);
+    }
+  });
 });

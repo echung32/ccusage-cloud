@@ -429,9 +429,11 @@ export function deserializeRateTable(s: string): RateTable {
   const { v, m } = doc as Record<string, unknown>;
   if (v !== FORMAT_VERSION || typeof m !== 'object' || m === null) return table;
   for (const [key, raw] of Object.entries(m as Record<string, unknown>)) {
+    // A non-object entry fails here, before its fields are read; it is skipped, not fatal.
     const speeds = unpackSpeeds(raw);
+    if (speeds === null) continue;
     const tiers = unpackTiers((raw as Record<string, unknown>)['t']);
-    if (speeds === null || tiers === null) continue;
+    if (tiers === null) continue;
     table.set(key, { ...speeds, tiers });
   }
   return table;
