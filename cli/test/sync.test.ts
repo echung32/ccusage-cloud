@@ -16,6 +16,8 @@ import type { UsageBucket } from '../src/usage/types';
 import { COLD_MS, fileKeyOf, Ledger } from '../src/usage/ledger';
 import { scanAll } from '../src/usage/scan';
 import type { DirtyFile } from '../src/usage/ledger';
+import type { SqliteModule } from '../src/usage/opencode';
+import { addOpenCodeReply, deleteOpenCodeSession, writeOpenCodeDb } from './opencode-fixture';
 import {
   canonical,
   logEnv,
@@ -777,6 +779,135 @@ describe('syncUsage', () => {
           legacyIds: [uuid],
         },
       ]);
+    });
+  });
+
+  describe('OpenCode', () => {
+    const SESSIONS = [
+      { id: 'ses_a', directory: '/w/a', replies: 2 },
+      { id: 'ses_b', directory: '/w/b', replies: 1 },
+    ];
+    const A = fileKeyOf('opencode:ses_a');
+    const B = fileKeyOf('opencode:ses_b');
+    const withScan = (fetchFn: typeof fetch, scan: Partial<SyncOpts['scan']>, extra: Partial<SyncOpts> = {}) =>
+      opts(fetchFn, { ...extra, scan: { ...opts(fetchFn).scan, ...scan } });
+    const skippedLogs = () => logs.filter((m) => m.startsWith('Skipped OpenCode usage:'));
+    const opencodeIds = () => Ledger.load(ledgerPath).fileIds().filter((id) => id.startsWith('opencode:')).sort();
+
+    it('uploads one file per session, its buckets under the session id and directory', async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 2, filesRead: 2, rejected: 0 });
+      const files = new Map(rec.bodies[0]!.files.map((f) => [f.fileKey, f]));
+      expect([...files.keys()].sort()).toEqual([A, B].sort());
+      const bucket = { hour: '2026-10-08T11', model: 'gpt-x', speed: 'standard', cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, reasoning: 0 };
+      expect(files.get(A)).toMatchObject({
+        source: 'opencode',
+        buckets: [{ ...bucket, sessionId: 'ses_a', projectPath: '-w-a', input: 2, output: 20, requests: 2, legacyIds: ['ses_a'] }],
+      });
+      expect(files.get(B)).toMatchObject({
+        source: 'opencode',
+        buckets: [{ ...bucket, sessionId: 'ses_b', projectPath: '-w-b', input: 1, output: 10, requests: 1, legacyIds: ['ses_b'] }],
+      });
+      expect(skippedLogs()).toEqual([]);
+    });
+
+    it('sends nothing and reads nothing when no session changed', async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toEqual({ uploaded: 0, chunks: 0, filesRead: 0, rejected: 0 });
+      expect(rec.bodies).toHaveLength(1);
+    });
+
+    it('re-uploads only the session that gained a row', async () => {
+      const db = writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      addOpenCodeReply(db, 'ses_a', 3);
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 1, filesRead: 1 });
+      expect(rec.bodies[1]!.files.map((f) => f.fileKey)).toEqual([A]);
+      expect(rec.server.rowsOf(A)).toMatchObject([{ output: 30, requests: 3 }]);
+    });
+
+    it('drops a session deleted from the database, keeping its server rows', async () => {
+      const db = writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      deleteOpenCodeSession(db, 'ses_b');
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+      expect(opencodeIds()).toEqual(['opencode:ses_a']);
+      expect(rec.server.rowsOf(B)).toHaveLength(1);
+      expect(rec.bodies).toHaveLength(1);
+      expect(Ledger.load(ledgerPath).dirtyFiles()).toEqual([]);
+    });
+
+    it('Review Focus 1: a corrupt database is skipped with one log line; its entries stay and Claude still syncs', async () => {
+      const db = writeOpenCodeDb(home, SESSIONS);
+      writeClaudeFile(home, 's1', { hours: 1 });
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      for (const side of ['-wal', '-shm']) rmSync(db + side, { force: true });
+      writeFileSync(db, Buffer.alloc(8192, 0xa7));
+      const s2 = writeClaudeFile(home, 's2', { hours: 1 });
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 1, filesRead: 1 });
+      expect(skippedLogs()).toHaveLength(1);
+      expect(rec.bodies[1]!.files.map((f) => f.fileKey)).toEqual([fileKeyOf(s2)]);
+      const ledger = Ledger.load(ledgerPath);
+      expect(ledger.file('opencode:ses_a')).toBeDefined();
+      expect(ledger.file('opencode:ses_b')).toBeDefined();
+      expect(rec.server.rowsOf(A)).toHaveLength(1);
+      expect(rec.server.rowsOf(B)).toHaveLength(1);
+    });
+
+    it('Review Focus 2: without node:sqlite, the other sources sync and OpenCode entries are kept', async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      writeClaudeFile(home, 's1', { hours: 1 });
+      writeCodexFile(home, { turns: 1 });
+      writePiFile(home, 'p1', { replies: [{ responseId: 'resp_1', ts: Date.parse('2026-10-08T11:05:00.000Z') }] });
+      expect(await syncUsage(cfg, withScan(rec.fetchFn, { sqlite: null }))).toMatchObject({ filesRead: 3 });
+      expect(skippedLogs()).toHaveLength(1);
+      expect(rec.bodies[1]!.files.map((f) => f.source).sort()).toEqual(['claude', 'codex', 'pi']);
+      expect(opencodeIds()).toEqual(['opencode:ses_a', 'opencode:ses_b']);
+    });
+
+    it('--source opencode reads only the database', async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      writeClaudeFile(home, 's1', { hours: 1 });
+      const rec = recordingFetch();
+      expect(await syncUsage(cfg, opts(rec.fetchFn, { sources: ['opencode'] }))).toMatchObject({ filesRead: 2 });
+      expect(rec.bodies[0]!.files.map((f) => f.source)).toEqual(['opencode', 'opencode']);
+      expect(Ledger.load(ledgerPath).fileIds().sort()).toEqual(['opencode:ses_a', 'opencode:ses_b']);
+    });
+
+    it('--source claude never opens the database', async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      const s1 = writeClaudeFile(home, 's1', { hours: 1 });
+      const throwing = {
+        DatabaseSync: class {
+          constructor() {
+            throw new Error('opened the OpenCode database');
+          }
+        },
+      } as unknown as SqliteModule;
+      const rec = recordingFetch();
+      const sync = await syncUsage(cfg, withScan(rec.fetchFn, { sqlite: throwing }, { sources: ['claude'] }));
+      expect(sync).toMatchObject({ filesRead: 1 });
+      expect(rec.bodies[0]!.files.map((f) => f.fileKey)).toEqual([fileKeyOf(s1)]);
+      expect(skippedLogs()).toEqual([]);
+      // The stub does throw once the scan reads OpenCode.
+      await syncUsage(cfg, withScan(rec.fetchFn, { sqlite: throwing }));
+      expect(skippedLogs()).toEqual(['Skipped OpenCode usage: opened the OpenCode database']);
+    });
+
+    it('--rescan re-reads and re-uploads every session', async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(await syncUsage(cfg, opts(rec.fetchFn, { rescan: true }))).toMatchObject({ uploaded: 2, filesRead: 2 });
+      expect(rec.bodies[1]!.files.map((f) => f.fileKey).sort()).toEqual([A, B].sort());
     });
   });
 });

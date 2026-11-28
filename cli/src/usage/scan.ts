@@ -7,6 +7,7 @@ import {
   codexRoots,
   defaultZstd,
   listLogFiles,
+  opencodeDbPath,
   piRoots,
   readLines,
   type BeginRead,
@@ -15,6 +16,7 @@ import {
   type ZstdFn,
 } from './files.js';
 import type { Ledger } from './ledger.js';
+import { loadSqlite, openOpenCodeDb, type OpenCodeDb, type OpenCodeSession, type SqliteModule } from './opencode.js';
 import { createPiParser, piSessionId } from './pi.js';
 import { ALL_SOURCES, DEDUPED_SOURCES, type Source, type UsageRecord } from './types.js';
 
@@ -26,6 +28,8 @@ export interface ScanOptions {
   sources?: readonly Source[];
   /** Omitted: use `zlib.zstdDecompressSync` when this Node has it. null: treat zstd as unsupported. */
   zstd?: ZstdFn | null;
+  /** Omitted: `loadSqlite()`. null: treat node:sqlite as unavailable, so OpenCode is skipped. */
+  sqlite?: SqliteModule | null;
   log?: (msg: string) => void;
   /** Clock for tombstone expiry and compaction, in ms. Defaults to Date.now(). */
   now?: number;
@@ -294,17 +298,89 @@ function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass:
   ledger.settleRederive(complete);
 }
 
+/** This scan's read of OpenCode's database. */
+interface OpenCodePass {
+  path: string;
+  db: OpenCodeDb;
+  sessions: OpenCodeSession[];
+  /** Every changed session was read, so a session missing from `sessions` is gone. */
+  ok: boolean;
+}
+
+/** Each OpenCode session is one ledger entry; its path is the database's. */
+const openCodeFileId = (sessionId: string) => `opencode:${sessionId}`;
+
+function skipOpenCode(err: unknown, pass: Pass): void {
+  pass.result.filesSkipped++;
+  pass.opts.log?.(`Skipped OpenCode usage: ${err instanceof Error ? err.message : String(err)}`);
+}
+
+/**
+ * Opens OpenCode's database and lists its sessions; the caller closes it. null when there is no
+ * database, or when it can't be found, opened or listed (logged once).
+ */
+function openOpenCode(pass: Pass): OpenCodePass | null {
+  const { opts } = pass;
+  let db: OpenCodeDb | undefined;
+  try {
+    const path = opencodeDbPath(opts.env, opts.home);
+    if (path === null) return null;
+    const sqlite = opts.sqlite === undefined ? loadSqlite() : opts.sqlite;
+    if (sqlite === null) throw new Error(`Node ${process.version} has no node:sqlite; use Node 22.15 or newer`);
+    db = openOpenCodeDb(path, sqlite);
+    return { path, db, sessions: db.sessions(), ok: true };
+  } catch (err) {
+    db?.close();
+    skipOpenCode(err, pass);
+    return null;
+  }
+}
+
+const sameSignature = (a: FileCursor, b: FileCursor) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.head === b.head;
+
+/**
+ * Reads every session whose signature changed (or that needs a full read), then replaces each
+ * one's entry whole. All are read before any is applied, so a failed read (logged once) leaves
+ * every OpenCode entry as it was.
+ */
+function readOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): void {
+  const prepared: Prepared[] = [];
+  for (const session of oc.sessions) {
+    const fileId = openCodeFileId(session.id);
+    const entry = ledger.file(fileId);
+    if (entry && !entry.needsFullRead && sameSignature(entry.cursor, session.signature)) continue;
+    try {
+      const records = oc.db.records(session.id);
+      const target: Target = { source: 'opencode', fileId, path: oc.path };
+      prepared.push({ target, kind: 'full', records, cursor: session.signature, switching: false });
+    } catch (err) {
+      oc.ok = false;
+      skipOpenCode(err, pass);
+      return;
+    }
+  }
+  for (const p of prepared) {
+    pass.result.filesRead++;
+    // OpenCode records aren't deduped, so applying one never calls for a re-derive.
+    apply(ledger, p, pass.result);
+  }
+}
+
 /** Pi's `subagent-artifacts/` directories are never entered (a non-goal of the spec). */
 const PI_SKIP_DIRS = ['subagent-artifacts'];
 
 /**
- * Reads new lines from every Claude, Codex and Pi log into the ledger, in first-sight order.
- * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
+ * Reads new lines from every Claude, Codex and Pi log into the ledger, in first-sight order, and
+ * each changed OpenCode session from OpenCode's database (one entry per session, read whole).
+ * - Every listed file and session gets its seq at discovery, in sorted order, whether or not it
+ *   can be read.
+ * - A database that can't be found, opened or read is logged once; no OpenCode entry changes.
  * - When deduped ownership changed (a key released or claimed out of order, or a tombstone
  *   expiring), every Claude and Pi file is re-derived in one pass after the main pass; a pass that
  *   couldn't read them all repeats on the next scan, and so does one this scan's `sources` keeps
  *   from reading every deduped source.
- * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
+ * - A file that is gone and acknowledged is dropped and tombstoned for 45 days; so is an OpenCode
+ *   session missing from a database this scan read.
  * - Acknowledged files unchanged for 7 days are compacted.
  * - `dropGone: false` and `compact: false` turn those two off.
  * - `sources` limits all of it, except compaction, to the given sources' files.
@@ -334,8 +410,18 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
         )
       : []),
   ];
-  for (const t of [...targets].sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
-    ledger.discover(t.fileId, t.source, t.path);
+  // OpenCode never goes through readLines: its sessions are read from the database here.
+  const oc = sources.has('opencode') ? openOpenCode(pass) : null;
+  const openCodeTargets: Target[] =
+    oc?.sessions.map((s) => ({ source: 'opencode', fileId: openCodeFileId(s.id), path: oc.path })) ?? [];
+  try {
+    const all = [...targets, ...openCodeTargets];
+    for (const t of all.sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
+      ledger.discover(t.fileId, t.source, t.path);
+    }
+    if (oc) readOpenCode(ledger, oc, pass);
+  } finally {
+    oc?.db.close();
   }
 
   for (const target of bySeq(ledger, targets)) {
@@ -353,12 +439,15 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,
   // unless it is compacted: a pending compacted file (--rescan) has no buckets left to send.
+  // An OpenCode session is gone only when this scan read OpenCode's database and it isn't there.
   if (opts.dropGone !== false) {
-    const present = new Set(targets.map((t) => t.fileId));
+    const present = new Set([...targets, ...openCodeTargets].map((t) => t.fileId));
     for (const fileId of ledger.fileIds()) {
-      if (!sources.has(ledger.file(fileId)!.source)) continue;
-      if (present.has(fileId) || (ledger.isDirty(fileId) && ledger.file(fileId)!.buckets !== null)) continue;
-      if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
+      const entry = ledger.file(fileId)!;
+      if (!sources.has(entry.source)) continue;
+      if (present.has(fileId) || (ledger.isDirty(fileId) && entry.buckets !== null)) continue;
+      const gone = entry.source === 'opencode' ? oc?.ok === true : isGone(entry.path);
+      if (gone) ledger.dropFile(fileId, now);
     }
   }
   if (opts.compact !== false) ledger.compactCold(now);

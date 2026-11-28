@@ -2,11 +2,17 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** Test log roots: pass `env` to ScanOptions, or stub these variables for the CLI. */
-export function logEnv(home: string): { CLAUDE_CONFIG_DIR: string; CODEX_HOME: string; PI_CODING_AGENT_DIR: string } {
+export function logEnv(home: string): {
+  CLAUDE_CONFIG_DIR: string;
+  CODEX_HOME: string;
+  PI_CODING_AGENT_DIR: string;
+  OPENCODE_DATA_DIR: string;
+} {
   return {
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
     CODEX_HOME: join(home, '.codex'),
     PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+    OPENCODE_DATA_DIR: join(home, '.local', 'share', 'opencode'),
   };
 }
 

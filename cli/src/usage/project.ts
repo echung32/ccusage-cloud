@@ -10,7 +10,7 @@ export function encodeProjectPath(cwd: string): string {
 export function legacyIdsFor(source: Source, sessionId: string, filePath: string): string[] {
   // An empty Claude session id would match nothing ccusage uploaded, so it gets no legacy id.
   if (source === 'claude') return sessionId ? [sessionId] : [];
-  if (source === 'pi') return sessionId ? [sessionId] : [];
+  if (source === 'pi' || source === 'opencode') return sessionId ? [sessionId] : [];
   const stem = basename(filePath).replace(/\.jsonl(\.zst)?$/, '');
   const date = /^rollout-(\d{4})-(\d{2})-(\d{2})/.exec(stem);
   // A date path, not a filesystem path: ccusage ids always use '/'.

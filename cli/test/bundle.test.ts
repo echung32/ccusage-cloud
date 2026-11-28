@@ -72,6 +72,7 @@ describe('standalone bundle', () => {
         CLAUDE_CONFIG_DIR: join(tempDir, 'claude'),
         CODEX_HOME: join(tempDir, 'codex'),
         PI_CODING_AGENT_DIR: join(tempDir, 'pi'),
+        OPENCODE_DATA_DIR: join(tempDir, 'opencode'),
         CCUSAGE_CLOUD_NO_SELF_UPDATE: '1',
       };
       // Async, so this process's server can answer while the CLI runs.

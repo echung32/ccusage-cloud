@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 /** node:sqlite, loaded at runtime so vitest never resolves it (as the CLI does). */
@@ -153,5 +155,59 @@ export function insertOldMessage(db: DatabaseSync, m: OldMessage, withTimeUpdate
       m.timeCreated,
       data,
     );
+  }
+}
+
+/** The first reply's time in the fixture databases `writeOpenCodeDb` builds. */
+export const OPENCODE_T0 = Date.parse('2026-10-08T11:05:00.000Z');
+
+/** Reply `n` (from 1) of a fixture session: seq n, one minute apart, 1 input and 10 output tokens. */
+function reply(sessionId: string, n: number): V2Message {
+  const at = OPENCODE_T0 + (n - 1) * 60_000;
+  return {
+    id: `msg_${sessionId}_${n}`,
+    sessionId,
+    type: 'assistant',
+    seq: n,
+    timeCreated: at,
+    timeUpdated: at,
+    data: v2Assistant({ created: at, tokens: { input: 1, output: 10 } }),
+  };
+}
+
+/**
+ * Writes `<home>/.local/share/opencode/opencode.db` (v2 layout) with `replies` assistant rows per
+ * session, and returns its path. `logEnv(home)` points OPENCODE_DATA_DIR at that directory.
+ */
+export function writeOpenCodeDb(home: string, sessions: Array<{ id: string; directory?: string; replies: number }>): string {
+  const dir = join(home, '.local', 'share', 'opencode');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'opencode.db');
+  createV2Db(
+    path,
+    sessions.map((s) => ({ id: s.id, directory: s.directory ?? '/w/repo', timeUpdated: OPENCODE_T0 })),
+    sessions.flatMap((s) => Array.from({ length: s.replies }, (_, i) => reply(s.id, i + 1))),
+  );
+  return path;
+}
+
+/** Adds reply `n` to a session of a `writeOpenCodeDb` database. */
+export function addOpenCodeReply(path: string, sessionId: string, n: number): void {
+  const db = openWritable(path);
+  try {
+    insertV2Message(db, reply(sessionId, n));
+  } finally {
+    db.close();
+  }
+}
+
+/** Deletes a session and its rows from a `writeOpenCodeDb` database. */
+export function deleteOpenCodeSession(path: string, sessionId: string): void {
+  const db = openWritable(path);
+  try {
+    db.prepare('DELETE FROM session_message WHERE session_id = ?').run(sessionId);
+    db.prepare('DELETE FROM session_v2 WHERE id = ?').run(sessionId);
+  } finally {
+    db.close();
   }
 }

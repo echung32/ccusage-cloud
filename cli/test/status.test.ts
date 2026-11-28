@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { run } from '../src/index';
+import { writeOpenCodeDb } from './opencode-fixture';
 import { logEnv, recordingFetch, writeClaudeFile, writeCodexFile } from './usage-fixtures';
 
 describe('status command', () => {
@@ -44,6 +45,22 @@ describe('status command', () => {
     expect(out).toContain('Pending:   2 file(s)');
     expect(fetchFn).not.toHaveBeenCalled();
     expect(existsSync(join(cfgDir, 'ledger.json'))).toBe(true);
+  });
+
+  it('counts OpenCode sessions not yet uploaded', async () => {
+    writeOpenCodeDb(home, [
+      { id: 'ses_a', replies: 2 },
+      { id: 'ses_b', replies: 1 },
+    ]);
+    vi.stubGlobal('fetch', recordingFetch().fetchFn);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await run(['status'])).toBe(0);
+    expect(output(log)).toContain('Files:     4');
+    expect(output(log)).toContain('Pending:   4 file(s)');
+    expect(await run(['sync'])).toBe(0);
+    log.mockClear();
+    expect(await run(['status'])).toBe(0);
+    expect(output(log)).toContain('Pending:   0 file(s)');
   });
 
   it('leaves the scanned usage pending for the next sync', async () => {

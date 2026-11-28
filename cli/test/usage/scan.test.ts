@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { redactPath } from '../../src/redact.js';
 import { fileKeyOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
 import { scanAll, type ScanOptions } from '../../src/usage/scan.js';
+import { loadSqlite, type SqliteDb, type SqliteModule } from '../../src/usage/opencode.js';
 import type { UsageBucket } from '../../src/usage/types.js';
+import { addOpenCodeReply, deleteOpenCodeSession, writeOpenCodeDb } from '../opencode-fixture.js';
 import { writePiFile } from '../usage-fixtures.js';
 
 const canChmod = process.platform !== 'win32' && process.getuid?.() !== 0;
@@ -1076,5 +1078,122 @@ describe('scanAll: Pi', () => {
     const l = new Ledger();
     expect(scanAll(l, opts).filesRead).toBe(1);
     expect(l.fileIds()).toEqual([f]);
+  });
+});
+
+describe('scanAll: OpenCode', () => {
+  const SESSIONS = [
+    { id: 'ses_a', directory: '/w/a', replies: 2 },
+    { id: 'ses_b', directory: '/w/b', replies: 1 },
+  ];
+  const IDS = ['opencode:ses_a', 'opencode:ses_b'];
+  const skippedLogs = () => logs.filter((m) => m.startsWith('Skipped OpenCode usage:'));
+
+  /** The real node:sqlite, counting opens and closes; statements whose SQL matches `failOn` throw. */
+  function countingSqlite(failOn: (sql: string) => boolean = () => false) {
+    const real = loadSqlite()!;
+    const calls = { opened: 0, closed: 0 };
+    const mod: SqliteModule = {
+      DatabaseSync: class {
+        private readonly db: SqliteDb;
+        constructor(path: string, o: { readOnly: boolean }) {
+          this.db = new real.DatabaseSync(path, o);
+          calls.opened++;
+        }
+        prepare(sql: string) {
+          const stmt = this.db.prepare(sql);
+          return failOn(sql)
+            ? {
+                all: () => {
+                  throw new Error('database is locked');
+                },
+              }
+            : stmt;
+        }
+        close() {
+          calls.closed++;
+          this.db.close();
+        }
+      },
+    };
+    return { mod, calls };
+  }
+
+  it('reads each session once into its own entry, then nothing while unchanged', () => {
+    writeOpenCodeDb(home, SESSIONS);
+    const l = new Ledger();
+    const { mod, calls } = countingSqlite();
+    expect(scanAll(l, { ...opts, sqlite: mod })).toMatchObject({ filesRead: 2, filesSkipped: 0 });
+    expect(l.fileIds()).toEqual(IDS);
+    expect(l.file('opencode:ses_a')).toMatchObject({ source: 'opencode', path: join(home, '.local', 'share', 'opencode', 'opencode.db') });
+    expect(scanAll(l, { ...opts, sqlite: mod }).filesRead).toBe(0);
+    expect(calls).toEqual({ opened: 2, closed: 2 });
+    expect(skippedLogs()).toEqual([]);
+  });
+
+  it('a read that fails closes the database, logs once, and leaves every entry as it was', () => {
+    const db = writeOpenCodeDb(home, SESSIONS);
+    const l = new Ledger();
+    sync(l);
+    const before = l.file('opencode:ses_a')!.cursor;
+    addOpenCodeReply(db, 'ses_a', 3);
+    deleteOpenCodeSession(db, 'ses_b');
+    const { mod, calls } = countingSqlite((sql) => sql.startsWith('SELECT data'));
+    expect(scanAll(l, { ...opts, sqlite: mod })).toMatchObject({ filesRead: 0, filesSkipped: 1 });
+    expect(skippedLogs()).toEqual(['Skipped OpenCode usage: database is locked']);
+    expect(calls).toEqual({ opened: 1, closed: 1 });
+    expect(l.fileIds()).toEqual(IDS);
+    expect(l.file('opencode:ses_a')!.cursor).toEqual(before);
+    // Readable again: the change is read and the gone session dropped.
+    expect(scanAll(l, opts).filesRead).toBe(1);
+    expect(l.fileIds()).toEqual(['opencode:ses_a']);
+  });
+
+  it('an OpenCode directory that cannot be listed is logged once and drops nothing', () => {
+    if (!canChmod) return;
+    writeOpenCodeDb(home, SESSIONS);
+    const l = new Ledger();
+    sync(l);
+    const dir = join(home, '.local', 'share', 'opencode');
+    chmodSync(dir, 0o000);
+    try {
+      expect(scanAll(l, opts)).toMatchObject({ filesRead: 0, filesSkipped: 1 });
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(skippedLogs()).toHaveLength(1);
+    expect(l.fileIds()).toEqual(IDS);
+  });
+
+  it('a deleted session not yet uploaded waits for its upload before it is dropped', () => {
+    const db = writeOpenCodeDb(home, SESSIONS);
+    const l = new Ledger();
+    scanAll(l, opts);
+    deleteOpenCodeSession(db, 'ses_b');
+    scanAll(l, opts);
+    expect(l.fileIds()).toEqual(IDS);
+    expect(upload(l)).toBe(2);
+    scanAll(l, opts);
+    expect(l.fileIds()).toEqual(['opencode:ses_a']);
+    expect(server.get(fileKeyOf('opencode:ses_b'))).toHaveLength(1);
+  });
+
+  it('without node:sqlite and without a database, nothing is logged', () => {
+    const l = new Ledger();
+    expect(scanAll(l, { ...opts, sqlite: null })).toMatchObject({ filesRead: 0, filesSkipped: 0 });
+    expect(logs).toEqual([]);
+  });
+
+  it('a compacted session that changes is re-read whole', () => {
+    const db = writeOpenCodeDb(home, SESSIONS);
+    const l = new Ledger();
+    const cold = { ...opts, now: Date.parse('2026-11-20T00:00:00.000Z') };
+    sync(l, cold);
+    scanAll(l, cold);
+    expect(l.file('opencode:ses_a')!.buckets).toBeNull();
+    expect(scanAll(l, cold).filesRead).toBe(0);
+    addOpenCodeReply(db, 'ses_a', 3);
+    expect(scanAll(l, cold).filesRead).toBe(1);
+    expect(sumOf(l.dirtyFiles().flatMap((f) => f.buckets))).toEqual({ input: 3, output: 30, requests: 3 });
   });
 });
