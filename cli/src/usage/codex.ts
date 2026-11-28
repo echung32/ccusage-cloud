@@ -310,6 +310,12 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
   const previous = state.lastCumulativeUsage;
   const latestCumulativeAtMs = state.latestCumulativeAtMs;
   const pending = state.unreportedRequests;
+  // A replayed snapshot is not the next baseline, and the requests read since it stay unexplained.
+  const keepBaseline = () => {
+    state.lastCumulativeUsage = previous;
+    state.latestCumulativeAtMs = latestCumulativeAtMs;
+    state.unreportedRequests = pending;
+  };
   // A valid snapshot remains the next baseline even when its paired request is malformed.
   if (cumulative !== null) rebaseCodexUsage(state, cumulative, timestampMs);
   if (last === null || (hasCumulative && cumulative === null)) {
@@ -329,6 +335,8 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
     previous !== null &&
     CODEX_USAGE_FIELDS.every((key) => cumulative[key] === previous[key])
   ) {
+    // An unchanged snapshot reports none of the requests read since the last one.
+    state.unreportedRequests = pending;
     return [];
   }
 
@@ -343,11 +351,15 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
     // A session resumed in a new Codex process restarts its cumulative counters at this request.
     const restarted = CODEX_USAGE_FIELDS.every((key) => cumulative[key] === last[key]);
     const sequenceStart = JSON.stringify([timestampMs, last]);
-    // Only the same event is a replay; a later request can restart with identical counters.
-    if (restarted && sequenceStart === state.sequenceStartSignature) {
-      state.lastCumulativeUsage = previous;
-      // The retained baseline keeps its own age; one of unknown age must not take the replay's.
-      if (latestCumulativeAtMs === null) state.latestCumulativeAtMs = null;
+    // The same event is a replay, and so is a restart from before the baseline's time (an earlier
+    // sequence start re-emitted after a later restart). A later request can restart with identical
+    // counters. The retained baseline keeps its own age.
+    if (
+      restarted &&
+      (sequenceStart === state.sequenceStartSignature ||
+        (latestCumulativeAtMs !== null && timestampMs < latestCumulativeAtMs))
+    ) {
+      keepBaseline();
       return [];
     }
     // Forks and paginated continuations can inherit totals without copying a counter snapshot, and
@@ -372,10 +384,7 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
             (timestampMs === latestCumulativeAtMs &&
               lowered &&
               cumulative.input_tokens + cumulative.output_tokens > 0));
-        if (replayed) {
-          state.lastCumulativeUsage = previous;
-          if (pending !== null) state.unreportedRequests = pending;
-        }
+        if (replayed) keepBaseline();
         noteMalformedRecord(state);
         return [];
       }

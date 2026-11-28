@@ -219,6 +219,61 @@ describe('parseCodexLine', () => {
     expect(state.malformedRecords).toBe(1);
   });
 
+  it('a repeated snapshot keeps pending ledger usage', () => {
+    const U10 = usage(10, 0, 0);
+    const U20 = usage(20, 0, 0);
+    const U30 = usage(30, 0, 0);
+    const state = initialCodexState();
+    const out = feed(
+      [
+        sessionMeta({}),
+        turnContext('gpt-6.2-sol'),
+        tokenCount(U10, U10, 1000),
+        usageRecord(U20, 2000),
+        tokenCount(U10, U10, 1000),
+        usageRecord(U30, 3000),
+        tokenCount(U30, usage(60, 0, 0), 3001),
+      ],
+      state,
+    );
+    expect(out.flat().map((r) => [r.timestampMs - T0, r.tokens.input])).toEqual([
+      [1000, 10],
+      [2000, 20],
+      [3001, 30],
+    ]);
+    expect(state.malformedRecords).toBe(0);
+  });
+
+  it('an earlier sequence start replayed after a restart is not billed again', () => {
+    const U10 = usage(10, 0, 0);
+    const U20 = usage(20, 0, 0);
+    const U5 = usage(5, 0, 0);
+    const U7 = usage(7, 0, 0);
+    const state = initialCodexState();
+    const out = feed(
+      [
+        sessionMeta({}),
+        turnContext('gpt-6.2-sol'),
+        tokenCount(U10, U10, 1000),
+        tokenCount(U20, usage(30, 0, 0), 2000),
+        tokenCount(U5, U5, 3000),
+        tokenCount(U10, U10, 1000),
+        // The replay keeps the restarted baseline, and a genuinely later restart still bills.
+        tokenCount(U5, usage(10, 0, 0), 4000),
+        tokenCount(U7, U7, 5000),
+      ],
+      state,
+    );
+    expect(out.flat().map((r) => [r.timestampMs - T0, r.tokens.input])).toEqual([
+      [1000, 10],
+      [2000, 20],
+      [3000, 5],
+      [4000, 5],
+      [5000, 7],
+    ]);
+    expect(state.malformedRecords).toBe(0);
+  });
+
   it('skips invalid JSON', () => {
     expect(parseCodexLine('{not json', initialCodexState())).toEqual([]);
   });
