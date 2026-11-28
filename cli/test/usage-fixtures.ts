@@ -79,24 +79,48 @@ export function writeCodexFile(home: string, o: { turns: number; cwd?: string; e
   return path;
 }
 
+export type WireBucket = Record<string, unknown> & {
+  hour: string;
+  sessionId: string;
+  model: string;
+  speed: string;
+  projectPath: string;
+  legacyIds: string[];
+};
+
 export interface WireFile {
   fileKey: string;
   source: string;
-  buckets: Array<Record<string, unknown> & { hour: string; projectPath: string; legacyIds: string[] }>;
+  replace: boolean;
+  buckets: WireBucket[];
 }
+
+const wireKey = (b: WireBucket) => [b.hour, b.sessionId, b.model, b.speed, b.projectPath].join('\t');
 
 export interface Recorded {
   fetchFn: typeof fetch;
   urls: string[];
   bodies: Array<{ files: WireFile[] }>;
   headers: Array<Record<string, string>>;
-  /** What the server would hold under R8: each posted file replaces that file's rows. */
-  server: Map<string, WireFile['buckets']>;
+  /**
+   * What the server holds (R8 + R26): `replace: true` deletes the file's rows, then inserts;
+   * `replace: false` upserts by bucket key.
+   */
+  server: Map<string, Map<string, WireBucket>>;
+}
+
+/** Applies an acknowledged request to a simulated server. */
+export function applyToServer(server: Recorded['server'], body: { files: WireFile[] }): void {
+  for (const f of body.files) {
+    const rows = f.replace ? new Map<string, WireBucket>() : (server.get(f.fileKey) ?? new Map<string, WireBucket>());
+    for (const b of f.buckets) rows.set(wireKey(b), b);
+    server.set(f.fileKey, rows);
+  }
 }
 
 /** A fake fetch that records every call. `statuses` are returned in order, then 200. */
-export function recordingFetch(statuses: number[] = []): Recorded {
-  const rec: Omit<Recorded, 'fetchFn'> = { urls: [], bodies: [], headers: [], server: new Map() };
+export function recordingFetch(statuses: number[] = [], server: Recorded['server'] = new Map()): Recorded {
+  const rec: Omit<Recorded, 'fetchFn'> = { urls: [], bodies: [], headers: [], server };
   let call = 0;
   const fetchFn = (async (url: string | URL, init?: RequestInit) => {
     rec.urls.push(String(url));
@@ -104,15 +128,15 @@ export function recordingFetch(statuses: number[] = []): Recorded {
     const body = JSON.parse(String(init?.body)) as { files: WireFile[] };
     rec.bodies.push(body);
     const status = statuses[call++] ?? 200;
-    if (status === 200) for (const f of body.files) rec.server.set(f.fileKey, f.buckets);
+    if (status === 200) applyToServer(rec.server, body);
     return new Response(status === 200 ? '{}' : 'error', { status });
   }) as unknown as typeof fetch;
   return { ...rec, fetchFn };
 }
 
 /** A server map in a canonical order, for comparing two runs. */
-export function canonical(server: Map<string, WireFile['buckets']>): [string, string[]][] {
+export function canonical(server: Recorded['server']): [string, string[]][] {
   return [...server.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, buckets]) => [k, buckets.map((b) => JSON.stringify(b)).sort()]);
+    .map(([k, rows]) => [k, [...rows.values()].map((b) => JSON.stringify(b)).sort()]);
 }

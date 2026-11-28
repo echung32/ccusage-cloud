@@ -3,11 +3,12 @@ import { dirname, join } from 'node:path';
 import type { Config } from './config';
 import { Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
+import type { UsageBucket } from './usage/types';
 
 export interface SyncOpts {
   fetchFn?: typeof fetch;
   ledgerPath?: string;
-  /** Max buckets per request; a file is never split, and one larger than this goes alone. */
+  /** Max buckets per request; a larger file is split into ordered segments (R26). */
   chunkSize?: number;
   retries?: number;
   /** Discard the ledger and rebuild it from the logs, re-uploading every file. */
@@ -46,34 +47,59 @@ async function postJson(
   throw lastErr instanceof Error ? lastErr : new Error('request failed');
 }
 
+/** Part of a file's upload. A file within the limit is a single segment. */
+export interface Segment {
+  file: DirtyFile;
+  buckets: UsageBucket[];
+  /** The first segment replaces the file's rows on the server; later ones upsert into them. */
+  replace: boolean;
+  /** The file is clean once its last segment is acknowledged. */
+  last: boolean;
+}
+
+function segmentsOf(file: DirtyFile, chunkSize: number): Segment[] {
+  if (file.buckets.length <= chunkSize) return [{ file, buckets: file.buckets, replace: true, last: true }];
+  const out: Segment[] = [];
+  for (let i = 0; i < file.buckets.length; i += chunkSize) {
+    out.push({
+      file,
+      buckets: file.buckets.slice(i, i + chunkSize),
+      replace: i === 0,
+      last: i + chunkSize >= file.buckets.length,
+    });
+  }
+  return out;
+}
+
 /**
- * Packs whole files into requests of at most `chunkSize` buckets. A file larger than that goes
- * alone; an empty file (a deletion of its rows) counts as one.
+ * Packs files into requests of at most `chunkSize` buckets (R26). A larger file is split into
+ * ordered segments sent in consecutive requests; an empty file (a deletion of its rows) counts as one.
  */
-export function chunkFiles(files: DirtyFile[], chunkSize: number): DirtyFile[][] {
-  const chunks: DirtyFile[][] = [];
-  let current: DirtyFile[] = [];
+export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
+  const chunks: Segment[][] = [];
+  let current: Segment[] = [];
   let size = 0;
-  for (const file of files) {
-    const n = Math.max(1, file.buckets.length);
+  for (const segment of files.flatMap((f) => segmentsOf(f, chunkSize))) {
+    const n = Math.max(1, segment.buckets.length);
     if (current.length > 0 && size + n > chunkSize) {
       chunks.push(current);
       current = [];
       size = 0;
     }
-    current.push(file);
+    current.push(segment);
     size += n;
   }
   if (current.length > 0) chunks.push(current);
   return chunks;
 }
 
-/** The `POST /ingest/usage` form of a file: token channels flattened onto each bucket. */
-function toWire(file: DirtyFile) {
+/** The `POST /ingest/usage` form of a segment: token channels flattened onto each bucket. */
+function toWire(segment: Segment) {
   return {
-    fileKey: file.fileKey,
-    source: file.source,
-    buckets: file.buckets.map((b) => ({
+    fileKey: segment.file.fileKey,
+    source: segment.file.source,
+    replace: segment.replace,
+    buckets: segment.buckets.map((b) => ({
       hour: b.hour,
       sessionId: b.sessionId,
       model: b.model,
@@ -140,9 +166,10 @@ export async function syncUsage(
   for (const chunk of chunkFiles(ledger.dirtyFiles(), chunkSize)) {
     const body = { files: chunk.map(toWire) };
     await postJson(new URL('/ingest/usage', cfg.serverUrl), body, cfg.token, fetchFn, retries);
-    ledger.markClean(chunk.map((f) => f.fileKey));
+    // A file cut short mid-way stays dirty, so the next sync resends it whole, starting with replace.
+    ledger.markClean(chunk.filter((s) => s.last).map((s) => s.file.fileKey));
     ledger.save(path);
-    uploaded += chunk.reduce((n, f) => n + f.buckets.length, 0);
+    uploaded += chunk.reduce((n, s) => n + s.buckets.length, 0);
     chunks += 1;
   }
   saveLastSyncAt(path, Date.now());

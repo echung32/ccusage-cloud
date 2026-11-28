@@ -90,11 +90,10 @@ describe('syncUsage', () => {
     expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(13 - ackedFiles.length);
     expect(lastSyncAt(ledgerPath)).toBeNull();
 
-    const resumed = recordingFetch();
+    const resumed = recordingFetch([], failing.server);
     const res = await syncUsage(cfg, opts(resumed.fetchFn));
     expect(res.uploaded).toBe(1201 - ackedBuckets);
     expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
-    for (const [k, v] of resumed.server) failing.server.set(k, v);
 
     const cleanLedger = join(home, 'clean', 'ledger.json');
     const clean = recordingFetch();
@@ -133,7 +132,57 @@ describe('syncUsage', () => {
     const res = await syncUsage(cfg, opts(rec.fetchFn));
     expect(res.uploaded).toBe(0);
     expect(res.chunks).toBe(1);
-    expect(rec.bodies[1]!.files).toEqual([{ fileKey: key, source: 'claude', buckets: [] }]);
+    expect(rec.bodies[1]!.files).toEqual([{ fileKey: key, source: 'claude', replace: true, buckets: [] }]);
+    expect(rec.server.get(key)!.size).toBe(0);
+  });
+
+  it('splits a file larger than chunkSize into ordered segments (R26)', async () => {
+    writeClaudeFile(home, 'big', { hours: 1200 });
+    const rec = recordingFetch();
+    const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500 }));
+    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 1 });
+    expect(rec.bodies.map((b) => b.files.map((f) => [f.replace, f.buckets.length]))).toEqual([
+      [[true, 500]],
+      [[false, 500]],
+      [[false, 200]],
+    ]);
+    expect(new Set(rec.bodies.map((b) => b.files[0]!.fileKey)).size).toBe(1);
+    expect([...rec.server.values()][0]!.size).toBe(1200);
+  });
+
+  it('packs small files around a split file without reordering its segments (R26)', async () => {
+    writeClaudeFile(home, 'a-small', { hours: 3 });
+    writeClaudeFile(home, 'b-big', { hours: 12 });
+    writeClaudeFile(home, 'c-small', { hours: 2 });
+    const rec = recordingFetch();
+    const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 5 }));
+    expect(res.uploaded).toBe(17);
+    for (const body of rec.bodies) expect(body.files.reduce((n, f) => n + f.buckets.length, 0)).toBeLessThanOrEqual(5);
+    const bigKey = [...rec.server.entries()].find(([, rows]) => rows.size === 12)![0];
+    const segments = rec.bodies.flatMap((b, i) => b.files.filter((f) => f.fileKey === bigKey).map((f) => ({ i, f })));
+    expect(segments.map(({ f }) => [f.replace, f.buckets.length])).toEqual([[true, 5], [false, 5], [false, 2]]);
+    const requests = segments.map(({ i }) => i);
+    expect(requests).toEqual(requests.map((_, k) => requests[0]! + k));
+    for (const body of rec.bodies) for (const f of body.files) if (f.fileKey !== bigKey) expect(f.replace).toBe(true);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+  });
+
+  it('a failure mid-file leaves it dirty and the re-run restarts it with replace (R26)', async () => {
+    writeClaudeFile(home, 'big', { hours: 1200 });
+    const failing = recordingFetch([200, 503, 503, 503, 503]);
+    await expect(syncUsage(cfg, opts(failing.fetchFn, { chunkSize: 500, retries: 3 }))).rejects.toThrow(/503/);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(1);
+    expect([...failing.server.values()][0]!.size).toBe(500);
+
+    const resumed = recordingFetch([], failing.server);
+    const res = await syncUsage(cfg, opts(resumed.fetchFn, { chunkSize: 500 }));
+    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 0 });
+    expect(resumed.bodies.map((b) => b.files[0]!.replace)).toEqual([true, false, false]);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+
+    const clean = recordingFetch();
+    await syncUsage(cfg, { ...opts(clean.fetchFn, { chunkSize: 500 }), ledgerPath: join(home, 'clean', 'ledger.json') });
+    expect(canonical(failing.server)).toEqual(canonical(clean.server));
   });
 
   it('4xx not retried', async () => {
@@ -160,16 +209,26 @@ describe('chunkFiles', () => {
     source: 'claude',
     buckets: Array.from({ length: n }, () => ({}) as DirtyFile['buckets'][number]),
   });
-  const shape = (chunks: DirtyFile[][]) => chunks.map((c) => c.map((f) => f.buckets.length));
+  /** `key:size`, `+` for a continuation (replace false), `~` for a segment that isn't the file's last. */
+  const shape = (chunks: ReturnType<typeof chunkFiles>) =>
+    chunks.map((c) => c.map((g) => `${g.file.fileKey}:${g.buckets.length}${g.replace ? '' : '+'}${g.last ? '' : '~'}`));
 
   it('packs whole files up to the limit', () => {
-    expect(shape(chunkFiles([file(3), file(2), file(4), file(1)], 5))).toEqual([[3, 2], [4, 1]]);
+    expect(shape(chunkFiles([file(3), file(2), file(4), file(1)], 5))).toEqual([['k3:3', 'k2:2'], ['k4:4', 'k1:1']]);
   });
-  it('sends a file larger than the limit alone', () => {
-    expect(shape(chunkFiles([file(2), file(7), file(1)], 5))).toEqual([[2], [7], [1]]);
+  it('splits a file larger than the limit into ordered segments', () => {
+    expect(shape(chunkFiles([file(2), file(12), file(1)], 5))).toEqual([
+      ['k2:2'],
+      ['k12:5~'],
+      ['k12:5+~'],
+      ['k12:2+', 'k1:1'],
+    ]);
+  });
+  it('sends a file of exactly the limit whole', () => {
+    expect(shape(chunkFiles([file(5), file(1)], 5))).toEqual([['k5:5'], ['k1:1']]);
   });
   it('counts an empty file as one', () => {
-    expect(shape(chunkFiles([file(4), file(0), file(0)], 5))).toEqual([[4, 0], [0]]);
+    expect(shape(chunkFiles([file(4), file(0, 'e1'), file(0, 'e2')], 5))).toEqual([['k4:4', 'e1:0'], ['e2:0']]);
   });
   it('returns no chunks for no files', () => {
     expect(chunkFiles([], 500)).toEqual([]);

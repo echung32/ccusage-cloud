@@ -1,5 +1,6 @@
 import { execSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,10 +22,12 @@ describe('standalone bundle', () => {
     copyFileSync(bundleSrc, join(tempDir, 'cli.js'));
   }, 120_000);
 
-  it('bundle exists and valibot is inlined (no bare import)', () => {
+  it('bundle exists and imports only Node built-ins (no bare package import)', () => {
     const src = readFileSync(bundleSrc, 'utf8');
-    // Must not contain a bare external import of valibot
-    expect(src).not.toMatch(/from\s*["']valibot["']/);
+    const specifiers = [...src.matchAll(/(?:from\s*|import\s*\(\s*)["']([^"']+)["']/g)].map((m) => m[1]!);
+    expect(specifiers.length).toBeGreaterThan(0);
+    const external = specifiers.filter((s) => !s.startsWith('node:') && !builtinModules.includes(s));
+    expect(external).toEqual([]);
   });
 
   it('node cli.js --help exits 0 and lists enroll and sync', () => {

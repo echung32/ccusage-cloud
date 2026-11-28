@@ -9,10 +9,6 @@ importers:
   .: {}
 
   cli:
-    dependencies:
-      valibot:
-        specifier: ^1.0.0
-        version: 1.4.1(typescript@5.9.3)
     devDependencies:
       '@types/node':
         specifier: ^22.0.0
