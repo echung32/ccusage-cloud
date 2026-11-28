@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import * as zlib from 'node:zlib';
 
 const HEAD_BYTES = 64;
@@ -28,6 +28,29 @@ export function piRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()):
   // Trim only to detect a blank value; a real path keeps its exact spelling.
   const base = configured && configured.trim() !== '' ? configured : join(home, '.pi', 'agent');
   return [join(base, 'sessions')];
+}
+
+/**
+ * OpenCode's database: in the first non-blank `OPENCODE_DATA_DIR` entry, else
+ * `$XDG_DATA_HOME/opencode` when that is absolute, else `~/.local/share/opencode`. The file is
+ * `opencode.db`, else the first `opencode-*.db` in sorted order; null when there is none.
+ */
+export function opencodeDbPath(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | null {
+  const configured = env.OPENCODE_DATA_DIR?.split(',')
+    .map((s) => s.trim())
+    .find((s) => s.length > 0);
+  const xdg = env.XDG_DATA_HOME;
+  const dir = configured ?? (xdg && isAbsolute(xdg) ? join(xdg, 'opencode') : join(home, '.local', 'share', 'opencode'));
+  const main = join(dir, 'opencode.db');
+  if (existsSync(main)) return main;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const other = names.filter((n) => n.startsWith('opencode-') && n.endsWith('.db')).sort()[0];
+  return other === undefined ? null : join(dir, other);
 }
 
 interface Walk {
