@@ -92,4 +92,26 @@ describe("UsageChart", () => {
     fireEvent.mouseLeave(plot);
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
+
+  it("drops the hover when the periods change under a still pointer", () => {
+    const many = Array.from({ length: 90 }, (_, i) =>
+      new Date(Date.UTC(2026, 7, 31 + i)).toISOString().slice(0, 10),
+    );
+    const { container, rerender } = render(
+      <UsageChart series={SERIES} periods={many} mode="cost" resolution="day" weekly={false} />,
+    );
+    const plot = container.querySelector<HTMLElement>(".usage-chart-plot")!;
+    vi.spyOn(plot, "getBoundingClientRect").mockReturnValue({
+      left: 0, top: 0, right: 300, bottom: 224, width: 300, height: 224, x: 0, y: 0, toJSON: () => ({}),
+    });
+    fireEvent.mouseMove(plot, { clientX: 299, clientY: 20 });
+    expect(container.querySelector("line[data-crosshair]")).toBeInTheDocument();
+    rerender(<UsageChart series={SERIES} periods={many.slice(-7)} mode="cost" resolution="day" weekly={false} />);
+    expect(container.querySelector("line[data-crosshair]")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    // Same periods in a new array keep the hover.
+    fireEvent.mouseMove(plot, { clientX: 299, clientY: 20 });
+    rerender(<UsageChart series={SERIES} periods={[...many.slice(-7)]} mode="cost" resolution="day" weekly={false} />);
+    expect(container.querySelector("line[data-crosshair]")).toHaveAttribute("x1", "960");
+  });
 });

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UsageResponse } from "@/lib/types";
@@ -186,6 +186,79 @@ describe("UsagePage", () => {
     expect(screen.queryByText(/unpriced models/)).not.toBeInTheDocument();
   });
 
+  it("opens the estimate note on keyboard focus and closes it on Escape, even while hovered", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    const info = screen.getByRole("button", { name: "About this estimate" });
+    act(() => info.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Estimated at API list prices.");
+    expect(info).toHaveAttribute("aria-expanded", "true");
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    act(() => info.blur());
+    await userEvent.hover(info);
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("shows the chart when only legacy daily points exist, with no provider summary", async () => {
+    const body = usage({
+      providers: [],
+      series: [{ period: "2026-11-27", source: "claude-code", tokens: 500, costUsd: 2 }],
+    });
+    vi.stubGlobal("fetch", api(body));
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Daily cost" })).toBeInTheDocument());
+    expect(screen.queryByText("No usage in this range")).not.toBeInTheDocument();
+    expect(document.querySelectorAll("path[data-area]")).toHaveLength(1);
+  });
+
+  it("shows the empty state only when both providers and series are empty", async () => {
+    vi.stubGlobal("fetch", api(usage({ providers: [], series: [] })));
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByText("No usage in this range")).toBeInTheDocument());
+  });
+
+  it("keeps a provider row that has sessions but no tokens or cost", async () => {
+    const body = usage();
+    body.providers.push({ source: "cursor", sessions: 3, tokens: 0, costUsd: 0 });
+    vi.stubGlobal("fetch", api(body));
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getAllByTestId("usage-provider")).toHaveLength(5));
+    const row = screen
+      .getAllByTestId("usage-provider")
+      .find((candidate) => candidate.querySelector(".usage-provider-name")!.textContent === "cursor")!;
+    expect(within(row).getByText("3 sessions")).toBeInTheDocument();
+    expect(within(row).getByText("0.0% of cost · 0 tokens")).toBeInTheDocument();
+  });
+
+  it("moves focus into a filter menu, navigates with arrows, and closes on Escape or Tab", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    const trigger = screen.getByRole("button", { name: /All devices/ });
+    await userEvent.click(trigger);
+    expect(screen.getByRole("menuitemcheckbox", { name: "All devices" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitemcheckbox", { name: "laptop" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+    expect(screen.getByRole("menuitemcheckbox", { name: "All devices" })).toHaveFocus();
+    await userEvent.keyboard("{ArrowUp}");
+    expect(screen.getByRole("menuitemcheckbox", { name: "desktop" })).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitemcheckbox", { name: "All devices" })).toHaveFocus();
+    await userEvent.tab();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("adds the unpriced note when some tokens are unpriced", async () => {
     const body = usage();
     body.totals.unpricedTokenShare = 0.123;
@@ -284,6 +357,25 @@ describe("UsagePage", () => {
     render(<UsagePage />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Not authorized" })).toBeInTheDocument());
     expect(loc.href).toBe(start);
+  });
+
+  it("shows the denial, not a retry, when only the usage request returns 401 after the gateway", async () => {
+    const start = "https://ccusage.ethanchung.dev/?returned=1";
+    const loc = { href: start };
+    vi.stubGlobal("location", loc as unknown as Location);
+    const f = vi.fn(async (url: string) =>
+      url.startsWith("/api/me")
+        ? new Response(JSON.stringify(ME), { status: 200 })
+        : new Response("{}", { status: 401 }),
+    );
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Not authorized" })).toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Something went wrong")).not.toBeInTheDocument();
+    expect(loc.href).toBe(start);
+    // The account check succeeded; only usage was refused.
+    expect(f.mock.calls.filter(([url]) => String(url).startsWith("/api/me"))).toHaveLength(1);
   });
 
   it("shows a retryable error when the account check fails", async () => {

@@ -6,7 +6,7 @@ import { ErrorState } from "./ui";
 export type AuthStatus = "checking" | "ok" | "denied" | "error";
 
 /** True when the gateway has already sent the viewer back (`?returned=1`, set by lib/api). */
-function returnedFromGateway(): boolean {
+export function returnedFromGateway(): boolean {
   return new URL(window.location.href).searchParams.get("returned") === "1";
 }
 
@@ -53,6 +53,15 @@ export function NotAuthorized() {
   );
 }
 
+/** The denied state: the gateway sent the viewer back still unauthenticated. */
+export function DeniedState() {
+  return (
+    <div className="alert" role="alert">
+      <NotAuthorized />
+    </div>
+  );
+}
+
 /**
  * Renders `children` unless the session check is denied or failed. Children render while the
  * check is still running; a function child receives the `/api/me` body (null until it arrives).
@@ -63,12 +72,7 @@ export function AuthGuard({
   children: ReactNode | ((me: Me | null) => ReactNode);
 }) {
   const { status, me, retry } = useAuth();
-  if (status === "denied")
-    return (
-      <div className="alert" role="alert">
-        <NotAuthorized />
-      </div>
-    );
+  if (status === "denied") return <DeniedState />;
   if (status === "error")
     return (
       <ErrorState

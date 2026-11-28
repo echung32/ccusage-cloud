@@ -239,7 +239,14 @@ function UsageChartPlot({
   formatTooltipPeriod: (period: string) => string;
   children: ReactNode;
 }) {
-  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  // The hover belongs to the period list it was measured on: a new range (say, by shortcut,
+  // with the pointer still) invalidates it rather than reusing its index at a new spacing.
+  const periodsKey = periods.join("|");
+  const [hover, setHover] = useState<{ index: number; periodsKey: string } | null>(null);
+  const hoverIndex =
+    hover !== null && hover.periodsKey === periodsKey && hover.index < periods.length
+      ? hover.index
+      : null;
   const plotRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const hoverPositionRef = useRef<{ x: number; y: number } | null>(null);
@@ -285,10 +292,11 @@ function UsageChartPlot({
     const index = Math.round(fraction * (periods.length - 1));
     hoverPositionRef.current = { x: localX, y: localY };
     positionTooltip();
-    setHoverIndex(Math.min(periods.length - 1, Math.max(0, index)));
+    setHover({ index: Math.min(periods.length - 1, Math.max(0, index)), periodsKey });
   };
 
   const hoveredPeriod = hoverIndex === null ? undefined : periods[hoverIndex];
+  const hovering = hoverIndex !== null && hoveredPeriod !== undefined;
 
   return (
     <div
@@ -297,7 +305,7 @@ function UsageChartPlot({
       onMouseMove={handleMove}
       onMouseLeave={() => {
         hoverPositionRef.current = null;
-        setHoverIndex(null);
+        setHover(null);
       }}
     >
       <svg
@@ -306,7 +314,7 @@ function UsageChartPlot({
         aria-hidden="true"
       >
         {children}
-        {hoverIndex === null ? null : (
+        {!hovering ? null : (
           <line
             data-crosshair=""
             x1={hoverIndex * stepX}
@@ -320,7 +328,7 @@ function UsageChartPlot({
         )}
       </svg>
 
-      {hoverIndex === null || hoveredPeriod === undefined ? null : (
+      {!hovering ? null : (
         <UsageChartTooltip
           tooltipRef={tooltipRef}
           label={formatTooltipPeriod(hoveredPeriod)}

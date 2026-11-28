@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 import type { RangeKey } from "@/lib/usageRange";
 import { RANGE_KEYS, type UsageMode, type UsageState } from "./useUsage";
 import { ProviderGlyph, providerLabel } from "./usageProviders";
@@ -123,12 +129,27 @@ function CheckboxMenu({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const all = selected.length === 0;
+
+  const items = () =>
+    [...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]') ?? [])];
+
+  // Opening moves focus to the first choice.
+  useEffect(() => {
+    if (open) items()[0]?.focus();
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
+    const outside = (target: EventTarget | null) =>
+      !rootRef.current?.contains(target as Node);
     const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+      if (outside(event.target)) setOpen(false);
+    };
+    // Focus leaving the menu (Tab, or a click elsewhere) closes it.
+    const onFocusIn = (event: FocusEvent) => {
+      if (outside(event.target)) setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
@@ -136,12 +157,29 @@ function CheckboxMenu({
       triggerRef.current?.focus();
     };
     document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onFocusIn);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
+
+  /** Arrow keys move between choices, wrapping; Home and End jump to the ends. */
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const list = items();
+    if (list.length === 0) return;
+    const current = list.indexOf(document.activeElement as HTMLElement);
+    let next: number;
+    if (event.key === "ArrowDown") next = (current + 1) % list.length;
+    else if (event.key === "ArrowUp") next = (current - 1 + list.length) % list.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = list.length - 1;
+    else return;
+    event.preventDefault();
+    list[next]?.focus();
+  };
 
   const toggle = (value: string) => {
     const current = all ? options.map((option) => option.value) : selected;
@@ -169,15 +207,27 @@ function CheckboxMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          setOpen(true);
+        }}
       >
         <span className="usage-crumb-text">{triggerLabel}</span>
         <ChevronDown />
       </button>
       {open ? (
-        <div className="usage-menu" role="menu" aria-label={allLabel}>
+        <div
+          ref={menuRef}
+          className="usage-menu"
+          role="menu"
+          aria-label={allLabel}
+          onKeyDown={onMenuKeyDown}
+        >
           <button
             type="button"
             role="menuitemcheckbox"
+            tabIndex={-1}
             aria-checked={all}
             className="usage-menu-item"
             onClick={() => onChange([])}
@@ -193,6 +243,7 @@ function CheckboxMenu({
                 key={option.value}
                 type="button"
                 role="menuitemcheckbox"
+                tabIndex={-1}
                 aria-checked={checked}
                 className="usage-menu-item"
                 onClick={() => toggle(option.value)}

@@ -953,7 +953,6 @@ tbody tr:hover {
   display: block;
   width: 100%;
   height: 100%;
-  overflow: visible;
 }
 .usage-chart-x {
   display: flex;

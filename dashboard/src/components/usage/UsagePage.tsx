@@ -3,7 +3,7 @@ import type { Me, UsageResponse } from "@/lib/types";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/usageFormat";
 import { fillPeriods, isWeekly } from "@/lib/usageRange";
 import { AppShell } from "../AppShell";
-import { AuthGuard } from "../AuthGuard";
+import { AuthGuard, DeniedState, returnedFromGateway } from "../AuthGuard";
 import { EmptyState, ErrorState, LoadingState } from "../ui";
 import { UsageChart } from "./UsageChart";
 import { UsageHeader } from "./UsageHeader";
@@ -34,11 +34,16 @@ function UsageContent({ me }: { me: Me | null }) {
   const providers = useKnownProviders(data, state.sources);
 
   let body;
-  if (error !== null && me !== null) {
+  if (error?.message === "unauthenticated") {
+    // A usage 401 after the gateway already sent the viewer back can't be retried into
+    // success; a first 401 is navigating to the gateway (lib/api).
+    body = returnedFromGateway() ? <DeniedState /> : <LoadingState />;
+  } else if (error !== null && me !== null) {
     body = <ErrorState message="We couldn't load your usage. Please try again." retry={retry} />;
   } else if (data === null || view === null) {
     body = <LoadingState />;
-  } else if (data.providers.length === 0) {
+  } else if (data.providers.length === 0 && data.series.length === 0) {
+    // Legacy daily usage can add series points with no provider summary, so both must be empty.
     body = (
       <EmptyState
         title="No usage in this range"
@@ -136,21 +141,23 @@ function UsageHero({ data, mode, figure }: { data: UsageResponse; mode: UsageMod
   );
 }
 
-/** The ⓘ beside "API estimate": opens on hover, focus or click. */
+/**
+ * The ⓘ beside "API estimate". Hover, focus or click opens it. It stays open while the button
+ * keeps focus, and closes on blur, on a pointer outside, or on Escape (even while hovered).
+ */
 function EstimateInfo({ unpricedShare }: { unpricedShare: number }) {
-  const [hovered, setHovered] = useState(false);
-  const [pinned, setPinned] = useState(false);
+  const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const popoverId = useId();
-  const open = hovered || pinned;
 
   useEffect(() => {
-    if (!pinned) return;
+    if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setPinned(false);
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPinned(false);
+      if (event.key === "Escape") setOpen(false);
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -158,23 +165,28 @@ function EstimateInfo({ unpricedShare }: { unpricedShare: number }) {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [pinned]);
+  }, [open]);
 
   return (
     <span
       className="usage-info"
       ref={rootRef}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => {
+        if (document.activeElement !== buttonRef.current) setOpen(false);
+      }}
     >
       <button
+        ref={buttonRef}
         type="button"
         className="usage-info-button"
         aria-label="About this estimate"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
-        onClick={() => setPinned((value) => !value)}
-        onBlur={() => setPinned(false)}
+        aria-describedby={open ? popoverId : undefined}
+        onClick={() => setOpen(true)}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
       >
         <svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
           <circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
@@ -197,9 +209,8 @@ function ProviderList({ data, mode, figure }: { data: UsageResponse; mode: Usage
   const { totals } = data;
   const value = (provider: UsageResponse["providers"][number]) =>
     mode === "cost" ? provider.costUsd : provider.tokens;
-  const ranked = data.providers
-    .filter((provider) => provider.tokens > 0 || provider.costUsd > 0)
-    .sort((a, b) => value(b) - value(a) || compareProviders(a.source, b.source));
+  // Every provider shows, zeros included: its sessions count toward the hero.
+  const ranked = [...data.providers].sort((a, b) => value(b) - value(a) || compareProviders(a.source, b.source));
 
   return (
     <div className="usage-providers">
