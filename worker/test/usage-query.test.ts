@@ -295,30 +295,35 @@ describe('usageQuery: legacy', () => {
     expect(r.projects.map((p) => p.sessions)).toEqual([1, 1]);
   });
 
-  it('falls back to the session columns when no breakdown entry is an object', async () => {
+  it('uses a breakdown only through its usable entries, else the session columns', async () => {
     const { userId, deviceId } = await owner();
-    await seedSession(env, { userId, deviceId, inputTokens: 10, outputTokens: 5, totalCost: 2, modelBreakdowns: ['unknown'] });
-    await seedSession(env, {
-      userId,
-      deviceId,
-      totalCost: 3,
-      modelBreakdowns: [7, { modelName: 'claude-opus-4-8', inputTokens: 100, outputTokens: 50, cost: 3 }],
-    });
-    for (const [id, breakdowns] of [
-      ['bad-json', '{not json'],
-      ['object', '{"modelName":"claude-opus-4-8"}'],
-    ]) {
-      await seedSession(env, { userId, deviceId, sessionId: id, inputTokens: 1, outputTokens: 0, totalCost: 0.5 });
+    /** A legacy session of 1 token and $1 whose stored model_breakdowns is `raw`. */
+    async function legacy(sessionId: string, raw: string, opts: { inputTokens?: number; totalCost?: number } = {}) {
+      await seedSession(env, { userId, deviceId, sessionId, inputTokens: 1, outputTokens: 0, totalCost: 1, ...opts });
       await env.DB.prepare('UPDATE sessions SET model_breakdowns = ? WHERE user_id = ? AND session_id = ?')
-        .bind(breakdowns, userId, id)
+        .bind(raw, userId, sessionId)
         .run();
     }
+    // No usable entry: each falls back to its session columns as '(unknown)'.
+    await legacy('string-entry', '["unknown"]');
+    await legacy('numeric-name', '[{"modelName":7,"inputTokens":99,"cost":9}]');
+    await legacy('empty-object', '[{}]');
+    await legacy('empty-name', '[{"modelName":"","inputTokens":99,"cost":9}]');
+    await legacy('invalid-json', '{not json');
+    await legacy('not-an-array', '{"modelName":"claude-opus-4-8"}');
+    // Mixed: only the usable entry counts, and the session columns are not used.
+    await legacy(
+      'mixed',
+      '[7,{"modelName":7,"inputTokens":99,"cost":9},{},{"modelName":"claude-opus-4-8","inputTokens":100,"outputTokens":50,"cost":3}]',
+      { inputTokens: 5000, totalCost: 50 },
+    );
     const r = await usageQuery(env.DB, rates, userId, q());
     expect(r.models).toEqual([
+      { model: '(unknown)', source: 'claude', tokens: 6, costUsd: 6 },
       { model: 'claude-opus-4-8', source: 'claude', tokens: 150, costUsd: 3 },
-      { model: '(unknown)', source: 'claude', tokens: 17, costUsd: 3 },
     ]);
-    expect(r.totals.costUsd).toBeCloseTo(6, 9);
+    expect(r.totals.costUsd).toBeCloseTo(9, 9);
+    expect(r.totals.sessions).toBe(7);
   });
 
   it('keeps the stored cost, split by list-price type and all standard speed', async () => {
@@ -591,9 +596,23 @@ describe('GET /api/usage', () => {
     await seedSession(env, { userId, deviceId, totalCost: 1, lastActivity: '2026-11-28T11:59:59.999Z' });
     await seedSession(env, { userId, deviceId, totalCost: 2, lastActivity: '2026-11-28T12:00:00.000Z' });
     await seedSession(env, { userId, deviceId, totalCost: 4, lastActivity: '2026-11-28T12:00:00.500Z' });
+    // Stored without milliseconds, the same instant as the inclusive bound: inside it.
+    await seedSession(env, { userId, deviceId, totalCost: 8, lastActivity: '2026-11-28T12:00:00Z' });
     const res = await asViewer(userId, '/api/usage?to=2026-11-28T12:00:00Z');
     expect(res.status).toBe(200);
-    expect(((await res.json()) as UsageResponse).totals.costUsd).toBeCloseTo(3, 9);
+    expect(((await res.json()) as UsageResponse).totals.costUsd).toBeCloseTo(1 + 2 + 8, 9);
+  });
+
+  it('filters a legacy activity with a UTC offset by its instant', async () => {
+    const { userId, deviceId } = await owner();
+    // 14:00 at +09:00 is 05:00Z.
+    await seedSession(env, { userId, deviceId, totalCost: 1, lastActivity: '2026-11-28T14:00:00.000+09:00' });
+    const cost = async (qs: string) =>
+      ((await (await asViewer(userId, `/api/usage?${qs}`)).json()) as UsageResponse).totals.costUsd;
+    expect(await cost('from=2026-11-28T04:00:00Z&to=2026-11-28T06:00:00Z')).toBeCloseTo(1, 9);
+    expect(await cost('from=2026-11-28T05:00:00Z&to=2026-11-28T05:00:00Z')).toBeCloseTo(1, 9);
+    expect(await cost('to=2026-11-28T04:59:59.999Z')).toBe(0);
+    expect(await cost('from=2026-11-28T05:00:00.001Z')).toBe(0);
   });
 
   it('reads a date-only bound as that whole UTC day', async () => {

@@ -59,8 +59,8 @@ const ISO_UTC = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z)?$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * A range bound as `YYYY-MM-DDTHH:MM:SS.sssZ`, the form every filter compares as text; null if
- * invalid. A date alone is the start of that UTC day for `from` and its last millisecond for `to`.
+ * A range bound as `YYYY-MM-DDTHH:MM:SS.sssZ`, the form the hourly and daily filters slice as
+ * text; null if invalid. A date alone is the start of that UTC day for `from` and its last millisecond for `to`.
  */
 function normalizeBound(s: string, edge: "from" | "to"): string | null {
   if (!ISO_UTC.test(s)) return null;

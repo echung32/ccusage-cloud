@@ -54,13 +54,15 @@ function newRows(b: Binds, userId: string, q: UsageQuery, range: NewRange): stri
 }
 
 /**
- * The unsuperseded legacy sessions in range, as a condition over alias `s`. The bounds are the
- * route's normalized `YYYY-MM-DDTHH:MM:SS.sssZ`, the form ccusage stores, so text order is time order.
+ * The unsuperseded legacy sessions in range, as a condition over alias `s`. `last_activity` is
+ * compared by instant: ccusage stores timestamps as the tool wrote them (`…12:00:00Z`, or
+ * `…14:00:00.000+09:00`), so text order is not time order. This forgoes the `last_activity`
+ * index, which is acceptable for the small, only-shrinking legacy table.
  */
 function legacyWhere(b: Binds, userId: string, q: UsageQuery): string {
   const where = [`s.user_id = ${b.add(userId)}`, 's.superseded_at IS NULL'];
-  if (q.from !== undefined) where.push(`s.last_activity >= ${b.add(q.from)}`);
-  if (q.to !== undefined) where.push(`s.last_activity <= ${b.add(q.to)}`);
+  if (q.from !== undefined) where.push(`julianday(s.last_activity) >= julianday(${b.add(q.from)})`);
+  if (q.to !== undefined) where.push(`julianday(s.last_activity) <= julianday(${b.add(q.to)})`);
   where.push(...inList(b, 's.device_id', q.devices), ...inList(b, 's.source', q.sources));
   return where.join(' AND ');
 }
@@ -69,30 +71,33 @@ function legacyWhere(b: Binds, userId: string, q: UsageQuery): string {
 const BREAKDOWNS = `CASE WHEN NOT json_valid(s.model_breakdowns) THEN '[]'
   WHEN json_type(s.model_breakdowns) = 'array' THEN s.model_breakdowns ELSE '[]' END`;
 
-// Only object entries are expanded: json_each yields a string element (`["unknown"]`) as bare
-// text, which json_extract (or json_type) parses as JSON and fails the whole request with
-// "malformed JSON". json_each's own `type` column needs no parse.
-const OBJECT_ENTRY = `je.type = 'object'`;
+// A usable breakdown entry: an object whose `modelName` is a non-empty string. json_each yields a
+// string element (`["unknown"]`) as bare text, which json_extract or json_type would parse as JSON
+// and fail the whole request with "malformed JSON", so json_each's own `type` column is checked
+// first, inside a CASE so the order is guaranteed.
+const USABLE_ENTRY = `CASE WHEN je.type = 'object'
+  THEN json_type(je.value, '$.modelName') = 'text' AND json_extract(je.value, '$.modelName') <> ''
+  ELSE 0 END`;
 
 /**
- * One row per object breakdown entry of each legacy session, or one '(unknown)' row from the
- * session columns when it has no such entry.
+ * One row per usable breakdown entry of each legacy session (unusable ones are skipped), or one
+ * '(unknown)' row from the session columns when it has no usable entry.
  */
 function legacyRows(where: string): string {
   const field = (name: string) => `COALESCE(json_extract(je.value, '$.${name}'), 0)`;
   return `legacy AS (
     SELECT s.device_id, s.source, s.session_id, s.project_path,
-           COALESCE(json_extract(je.value, '$.modelName'), '(unknown)') AS model,
+           json_extract(je.value, '$.modelName') AS model,
            ${field('inputTokens')} AS input, ${field('cacheReadTokens')} AS cache_read,
            ${field('cacheCreationTokens')} AS cache_write, ${field('outputTokens')} AS output,
            ${field('cost')} AS cost
     FROM sessions s, json_each(${BREAKDOWNS}) je
-    WHERE ${where} AND ${OBJECT_ENTRY}
+    WHERE ${where} AND ${USABLE_ENTRY}
     UNION ALL
     SELECT s.device_id, s.source, s.session_id, s.project_path, '(unknown)',
            s.input_tokens, s.cache_read_tokens, s.cache_creation_tokens, s.output_tokens, s.total_cost
     FROM sessions s
-    WHERE ${where} AND NOT EXISTS (SELECT 1 FROM json_each(${BREAKDOWNS}) je WHERE ${OBJECT_ENTRY})
+    WHERE ${where} AND NOT EXISTS (SELECT 1 FROM json_each(${BREAKDOWNS}) je WHERE ${USABLE_ENTRY})
   )`;
 }
 
