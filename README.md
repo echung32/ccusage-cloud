@@ -1,6 +1,6 @@
 # ccusage-cloud
 
-Aggregates per-device Claude Code and Codex usage into a private Cloudflare Worker and dashboard. The CLI reads the tools' own local session logs, totals token usage into hourly buckets, and uploads only those totals; the Worker prices them at API list prices. No external binary is needed.
+Aggregates per-device Claude Code, Codex, Pi and OpenCode usage into a private Cloudflare Worker and dashboard. The CLI reads the tools' own local session logs, totals token usage into hourly buckets, and uploads only those totals; the Worker prices them at API list prices. No external binary is needed.
 
 Key properties:
 
@@ -78,22 +78,24 @@ Saves `serverUrl`, `token`, and (optionally) `redactProjects: true` to `~/.confi
 ### `sync` — push usage to the Worker
 
 ```sh
-ccusage-cloud sync [--rescan] [--source claude|codex] [--redact-projects]
+ccusage-cloud sync [--rescan] [--source claude|codex|pi|opencode] [--redact-projects]
 ```
 
-Reads the local session logs of both supported tools:
+Reads the local session logs of the four supported tools:
 
 | Source | Logs read |
 |---|---|
 | `claude` (Claude Code) | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects/**/*.jsonl`, or each directory in `CLAUDE_CONFIG_DIR` (comma-separated) |
 | `codex` (Codex CLI) | `$CODEX_HOME/sessions/**` and `$CODEX_HOME/archived_sessions/**` (default `~/.codex`), both `*.jsonl` and `*.jsonl.zst` |
+| `pi` (Pi) | `$PI_CODING_AGENT_DIR/sessions/**/*.jsonl` (default `~/.pi/agent/sessions`); `subagent-artifacts/` directories are skipped |
+| `opencode` (OpenCode) | The SQLite database in `$OPENCODE_DATA_DIR`, else an absolute `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`: `opencode.db`, or the first `opencode-*.db`. Needs a Node with `node:sqlite`; on a Node without it, OpenCode is skipped |
 
 Each sync reads only what was appended since the last one, tracked in a local ledger at `~/.config/ccusage-cloud/ledger.json`, and uploads the hourly buckets of the files that changed. The first sync reads every log once and can take a while on a large history. Only one sync runs at a time; a second one started meanwhile prints `Skipped: another sync is running.`
 
 | Flag | Description |
 |---|---|
 | `--rescan` | Re-read every local log from the start and re-upload all usage, keeping the ledger (which files were seen, in what order, and which deleted files the server still holds). Already-uploaded buckets are overwritten with the same or corrected values; usage whose log files were deleted locally stays on the server untouched |
-| `--source claude\|codex` | Read and upload only that tool's usage (also on `status`). Without it, both are synced. Any other value (an earlier CLI accepted more) exits with an error before anything is uploaded |
+| `--source claude\|codex\|pi\|opencode` | Read and upload only that tool's usage (also on `status`). Without it, all four are synced. Any other value (an earlier CLI accepted more) exits with an error before anything is uploaded |
 | `--redact-projects` | Override the persisted setting for this run (SHA-256 project paths) |
 
 The other flags of the earlier ccusage-based CLI (`--ccusage-bin`, `--full`) are still accepted, so old enroll scripts and cron lines keep working, but they are ignored.
@@ -184,7 +186,7 @@ Every `sync` sends only hourly usage totals to your private Worker. Each bucket 
 | Request count | Model calls in the bucket |
 | Model name | e.g. `claude-opus-4-5` |
 | Speed | `standard`, `fast` or `ultrafast` (the service tier) |
-| Source name | `claude` or `codex` |
+| Source name | `claude`, `codex`, `pi` or `opencode` |
 | Session ID | The tool's session identifier, plus the ids an earlier ccusage-based sync used for it, so the Worker can replace that older copy |
 | `projectPath` | The session's working directory, encoded the way Claude Code names its project folders — **see below** |
 
@@ -194,7 +196,7 @@ The CLI also sends, per log file, an opaque key, a revision number and a hash of
 
 ### `projectPath` and `--redact-projects`
 
-By default `projectPath` is sent as plain text, encoded the way Claude Code names its project folders: every character other than a letter or digit becomes `-` (so `/home/you/my_project` is sent as `-home-you-my-project`), and Codex sessions are encoded the same way so both tools group together.
+By default `projectPath` is sent as plain text, encoded the way Claude Code names its project folders: every character other than a letter or digit becomes `-` (so `/home/you/my_project` is sent as `-home-you-my-project`), and Codex, Pi and OpenCode sessions are encoded the same way so all tools group together.
 
 Pass `--redact-projects` on `login` to persist the setting, or on any `sync`/`status` invocation to apply it for that run. When enabled, each `projectPath` is replaced with the **SHA-256 hex digest** of that encoded path before it leaves the device. The digest is deterministic, so the dashboard can still group sessions by project without knowing the actual path; only you can reverse it by hashing the encoded path locally.
 

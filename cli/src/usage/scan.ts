@@ -368,8 +368,8 @@ const PI_SKIP_DIRS = ['subagent-artifacts'];
 /**
  * Reads new lines from every Claude, Codex and Pi log into the ledger, in first-sight order, and
  * each changed OpenCode session from OpenCode's database (one entry per session, read whole).
- * - Every listed file and session gets its seq at discovery, in sorted order, whether or not it
- *   can be read.
+ * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
+ *   OpenCode sessions get theirs only after every changed session was read successfully.
  * - A database that can't be found, opened or read is logged once; no OpenCode entry changes.
  * - When deduped ownership changed (a key released or claimed out of order, or a tombstone
  *   expiring), every Claude and Pi file is re-derived in one pass after the main pass; a pass that

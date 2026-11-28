@@ -16,7 +16,7 @@ export interface SyncOpts {
   rescan?: boolean;
   /**
    * `--source` (R44): only these sources' files are read, and only their pending usage is sent,
-   * including usage an earlier unrestricted scan left in the ledger. Default: both.
+   * including usage an earlier unrestricted scan left in the ledger. Default: all four.
    */
   sources?: readonly Source[];
   scan?: Partial<ScanOptions>;

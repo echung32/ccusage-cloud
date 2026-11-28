@@ -203,7 +203,7 @@ migrations are added; repeat Step 5 only when changing the custom domain.
 
 ## Upgrading to the own-usage reader
 
-The CLI now reads Claude Code and Codex logs itself instead of running
+The CLI now reads Claude Code, Codex, Pi and OpenCode usage itself instead of running
 ccusage and uploads hourly buckets to `POST /ingest/usage`; the Worker prices
 them from a LiteLLM price table. Do these once, in order, when deploying this
 version over an existing installation.

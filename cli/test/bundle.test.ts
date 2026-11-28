@@ -33,6 +33,14 @@ describe('standalone bundle', () => {
     expect(external).toEqual([]);
   });
 
+  it('loads node:sqlite only through getBuiltinModule (no static import or require)', () => {
+    const src = readFileSync(bundleSrc, 'utf8');
+    expect(src).toContain('getBuiltinModule');
+    expect(src).not.toMatch(/from\s*["']node:sqlite["']/);
+    expect(src).not.toMatch(/require\(\s*["']node:sqlite["']\s*\)/);
+    expect(src).not.toMatch(/import\s*["']node:sqlite["']/);
+  });
+
   it('I9 (R52): carries the T3 Code MIT notice as a legal comment', () => {
     const src = readFileSync(bundleSrc, 'utf8');
     const banner = src.slice(0, src.indexOf('*/') + 2);
@@ -46,6 +54,7 @@ describe('standalone bundle', () => {
     const output = execSync('node cli.js --help', { cwd: tempDir }).toString();
     expect(output).toContain('enroll');
     expect(output).toContain('sync');
+    expect(output).toContain('claude, codex, pi or opencode');
   });
 
   it('node cli.js sync completes a zero-upload sync', async () => {
