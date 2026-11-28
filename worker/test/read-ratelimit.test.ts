@@ -30,13 +30,13 @@ describe('read API rate limiting', () => {
   });
 
   it('counts a read endpoint once even though two routers match /api/*', async () => {
-    // /api/summary is served by readApiRoutes but apiRoutes also has /api/* middleware.
+    // /api/usage is served by readApiRoutes but apiRoutes also has /api/* middleware.
     // Pre-seed the bucket to limit-1; a single request must tip it to the limit, not over.
     const { userId } = await seedUser(env);
     const bucket = Math.floor(Math.floor(Date.now() / 1000) / READ_RATE_WINDOW);
     const key = `rl:viewer:${userId}:${bucket}`;
     await env.RATE_LIMITS.put(key, String(READ_RATE_LIMIT - 1), { expirationTtl: READ_RATE_WINDOW + 60 });
-    expect((await asViewer(userId, '/api/summary')).status).toBe(200);
+    expect((await asViewer(userId, '/api/usage')).status).toBe(200);
     expect(Number(await env.RATE_LIMITS.get(key))).toBe(READ_RATE_LIMIT); // +1, not +2
   });
 });

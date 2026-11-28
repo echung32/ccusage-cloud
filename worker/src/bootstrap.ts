@@ -9,7 +9,7 @@ set -e
 SERVER="${server}"
 CODE="${code}"
 if ! command -v node >/dev/null 2>&1; then
-  echo "Node.js >= 20 is required. Install it from https://nodejs.org (ccusage needs it too)." >&2
+  echo "Node.js >= 22.15 is required. Install it from https://nodejs.org." >&2
   exit 1
 fi
 DIR="\${XDG_CONFIG_HOME:-$HOME/.config}/ccusage-cloud"
@@ -28,7 +28,7 @@ function ps1Script(server: string, code: string): string {
 $Server = '${server}'
 $Code = '${code}'
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  Write-Error 'Node.js >= 20 is required. Install it from https://nodejs.org (ccusage needs it too).'
+  Write-Error 'Node.js >= 22.15 is required. Install it from https://nodejs.org.'
   exit 1
 }
 $Dir = Join-Path $env:USERPROFILE '.config\\ccusage-cloud'

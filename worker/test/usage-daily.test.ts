@@ -70,7 +70,7 @@ async function seedDaily(userId: string, deviceId: string, source: string, day: 
   ).bind(userId, deviceId, source, day, tokens, cost, 1).run();
 }
 
-describe('summary byDay reads usage_daily', () => {
+describe('/api/usage series reads usage_daily', () => {
   it('includes dateless-session sources via usage_daily and honors from/to + source filters', async () => {
     const { userId, deviceId } = await seedDevice(env);
     // a session with NO dates (the opencode case) — must NOT drive the timeline
@@ -79,23 +79,19 @@ describe('summary byDay reads usage_daily', () => {
     await seedDaily(userId, deviceId, 'opencode', '2025-08-29', 500, 1.0);
     await seedDaily(userId, deviceId, 'claude', '2026-06-10', 200, 0.5);
 
-    const res = await asViewer(userId, '/api/summary');
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { byDay: { day: string; totalTokens: number }[]; byDaySource: { day: string; source: string }[] };
-    const days = body.byDay.map((d) => d.day).sort();
-    expect(days).toContain('2025-08-29'); // opencode history now visible
-    expect(days).toContain('2026-06-10');
-    expect(body.byDaySource.some((r) => r.source === 'opencode' && r.day === '2025-08-29')).toBe(true);
-
+    type Series = { series: { period: string; source: string; tokens: number }[] };
+    const series = async (path: string) => {
+      const res = await asViewer(userId, path);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as Series).series.map((s) => [s.period, s.source, s.tokens]);
+    };
+    expect(await series('/api/usage')).toEqual([
+      ['2025-08-29', 'opencode', 500], // opencode history visible
+      ['2026-06-10', 'claude', 200],
+    ]);
     // from filter clips the early day
-    const clipped = await asViewer(userId, '/api/summary?from=2026-01-01T00:00:00.000Z');
-    const clippedDays = ((await clipped.json()) as { byDay: { day: string }[] }).byDay.map((d) => d.day);
-    expect(clippedDays).not.toContain('2025-08-29');
-    expect(clippedDays).toContain('2026-06-10');
-
+    expect(await series('/api/usage?from=2026-01-01T00:00:00.000Z')).toEqual([['2026-06-10', 'claude', 200]]);
     // source filter narrows to claude
-    const claudeOnly = await asViewer(userId, '/api/summary?source=claude');
-    const coDays = ((await claudeOnly.json()) as { byDay: { day: string }[] }).byDay.map((d) => d.day);
-    expect(coDays).toEqual(['2026-06-10']);
+    expect(await series('/api/usage?source=claude')).toEqual([['2026-06-10', 'claude', 200]]);
   });
 });

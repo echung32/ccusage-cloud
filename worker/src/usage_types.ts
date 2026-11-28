@@ -2,16 +2,20 @@
 
 export type Resolution = 'hour' | 'day';
 
-export interface UsageQuery {
+/** The rows a read covers; shared by `GET /api/usage` and `GET /api/sessions`. */
+export interface UsageFilter {
   /** UTC `YYYY-MM-DDTHH:MM:SS.sssZ` (the route normalizes it), inclusive; absent means unbounded. */
   from?: string;
   to?: string;
-  resolution: Resolution;
-  /** Minutes east of UTC, −840…840; sets the local days of the day series. */
-  tzOffset: number;
   /** Empty means every device, or every source. */
   devices: string[];
   sources: string[];
+}
+
+export interface UsageQuery extends UsageFilter {
+  resolution: Resolution;
+  /** Minutes east of UTC, −840…840; sets the local days of the day series. */
+  tzOffset: number;
 }
 
 export interface UsageTotals {

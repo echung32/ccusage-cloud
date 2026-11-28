@@ -1,5 +1,5 @@
 import { lookupRate, priceGroup, type GroupTokens, type RateTable, type Speed } from './pricing';
-import type { UsageQuery, UsageResponse, UsageTotals } from './usage_types';
+import type { UsageFilter, UsageQuery, UsageResponse, UsageTotals } from './usage_types';
 
 /*
  * `GET /api/usage` (spec §4–§6). One `db.batch` with a fixed set of statements (seven at day
@@ -14,10 +14,13 @@ import type { UsageQuery, UsageResponse, UsageTotals } from './usage_types';
  *   split by type in the proportions of the list price, all at standard speed.
  * - The day series adds, per (device, source, UTC day), how far `usage_daily` exceeds the new
  *   data's whole-day total, separately for tokens and cost.
+ *
+ * The row selections and pricing below are exported for `GET /api/sessions` (queries.ts), so both
+ * endpoints count the same rows the same way.
  */
 
 /** Numbered bind parameters for one statement. */
-class Binds {
+export class Binds {
   readonly values: unknown[] = [];
   add(value: unknown): string {
     this.values.push(value);
@@ -25,7 +28,7 @@ class Binds {
   }
 }
 
-function prepare(db: D1Database, build: (b: Binds) => string): D1PreparedStatement {
+export function prepare(db: D1Database, build: (b: Binds) => string): D1PreparedStatement {
   const b = new Binds();
   const sql = build(b);
   return db.prepare(sql).bind(...b.values);
@@ -39,7 +42,7 @@ function inList(b: Binds, column: string, values: string[]): string[] {
 type NewRange = 'hour' | 'utcDay';
 
 /** The current-rev `usage_hourly` rows in range, as `FROM … WHERE …` over alias `h`. */
-function newRows(b: Binds, userId: string, q: UsageQuery, range: NewRange): string {
+export function newRows(b: Binds, userId: string, q: UsageFilter, range: NewRange): string {
   const where = [`h.user_id = ${b.add(userId)}`];
   if (q.from !== undefined) {
     where.push(range === 'hour' ? `h.hour >= substr(${b.add(q.from)}, 1, 13)` : `h.hour >= substr(${b.add(q.from)}, 1, 10)`);
@@ -59,7 +62,7 @@ function newRows(b: Binds, userId: string, q: UsageQuery, range: NewRange): stri
  * `…14:00:00.000+09:00`), so text order is not time order. This forgoes the `last_activity`
  * index, which is acceptable for the small, only-shrinking legacy table.
  */
-function legacyWhere(b: Binds, userId: string, q: UsageQuery): string {
+export function legacyWhere(b: Binds, userId: string, q: UsageFilter): string {
   const where = [`s.user_id = ${b.add(userId)}`, 's.superseded_at IS NULL'];
   if (q.from !== undefined) where.push(`julianday(s.last_activity) >= julianday(${b.add(q.from)})`);
   if (q.to !== undefined) where.push(`julianday(s.last_activity) <= julianday(${b.add(q.to)})`);
@@ -83,7 +86,7 @@ const USABLE_ENTRY = `CASE WHEN je.type = 'object'
  * One row per usable breakdown entry of each legacy session (unusable ones are skipped), or one
  * '(unknown)' row from the session columns when it has no usable entry.
  */
-function legacyRows(where: string): string {
+export function legacyRows(where: string): string {
   const field = (name: string) => `COALESCE(json_extract(je.value, '$.${name}'), 0)`;
   return `legacy AS (
     SELECT s.device_id, s.source, s.session_id, s.project_path,
@@ -102,7 +105,7 @@ function legacyRows(where: string): string {
 }
 
 /** The tier class of an `h` row: how many thresholds its average prompt per request exceeds. */
-function tierClass(b: Binds, thresholds: number[]): string {
+export function tierClass(b: Binds, thresholds: number[]): string {
   if (thresholds.length === 0) return '0';
   return `(SELECT COUNT(*) FROM json_each(${b.add(JSON.stringify(thresholds))}) t
     WHERE h.input + h.cache_read + h.cache_write_5m + h.cache_write_1h > t.value * MAX(1, h.requests))`;
@@ -110,14 +113,14 @@ function tierClass(b: Binds, thresholds: number[]): string {
 
 // Requests sum as MAX(1, requests), the denominator `tierClass` uses per bucket, so a group's
 // average prompt stays within its buckets' tier class even when some record zero requests.
-const NEW_SUMS = `SUM(h.input) AS input, SUM(h.cache_read) AS cacheRead, SUM(h.cache_write_5m) AS cacheWrite5m,
+export const NEW_SUMS = `SUM(h.input) AS input, SUM(h.cache_read) AS cacheRead, SUM(h.cache_write_5m) AS cacheWrite5m,
   SUM(h.cache_write_1h) AS cacheWrite1h, SUM(h.output) AS output, SUM(MAX(1, h.requests)) AS requests, NULL AS cost`;
 
 const LEGACY_SUMS = `SUM(input) AS input, SUM(cache_read) AS cacheRead, SUM(cache_write) AS cacheWrite5m,
   0 AS cacheWrite1h, SUM(output) AS output, 0 AS requests, SUM(cost) AS cost`;
 
 /** A priceable group: new (`cost` null) or legacy (`cost` is ccusage's stored cost). */
-interface GroupRow {
+export interface GroupRow {
   key: string;
   model: string;
   speed: string;
@@ -161,7 +164,7 @@ function asSpeed(s: string): Speed {
   return s === 'fast' || s === 'ultrafast' ? s : 'standard';
 }
 
-function price(rates: RateTable, row: GroupRow): PricedDetail {
+export function price(rates: RateTable, row: GroupRow): PricedDetail {
   const t: GroupTokens = {
     input: row.input,
     cacheRead: row.cacheRead,
@@ -226,7 +229,7 @@ function byCostDesc<T extends { costUsd: number | null; tokens: number }>(a: T, 
 // Thresholds are fixed per parsed table, and the cached table is reused across requests.
 const thresholdCache = new WeakMap<RateTable, number[]>();
 
-function tierThresholds(rates: RateTable): number[] {
+export function tierThresholds(rates: RateTable): number[] {
   let thresholds = thresholdCache.get(rates);
   if (thresholds === undefined) {
     const all = new Set<number>();
@@ -257,7 +260,7 @@ interface SessionCountRow {
 }
 
 /** A NUL-separated compound key; NUL never appears in ids, sources or paths. */
-const join = (...parts: string[]) => parts.join('\u0000');
+export const join = (...parts: string[]) => parts.join('\u0000');
 
 export async function usageQuery(db: D1Database, rates: RateTable, userId: string, q: UsageQuery): Promise<UsageResponse> {
   const thresholds = tierThresholds(rates);

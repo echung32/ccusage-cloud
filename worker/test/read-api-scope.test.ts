@@ -10,31 +10,20 @@ async function asViewer(userId: string, path: string) {
   return SELF.fetch(`https://example.com${path}`, { headers: { authorization: `Bearer ${token}` } });
 }
 
-describe('GET /api/summary?scope=group', () => {
-  it('legacy group scope returns only the viewer, including their projects', async () => {
+describe('legacy scope=group URLs', () => {
+  it('usage ignores scope=group and returns only the viewer', async () => {
     const { userId: a } = await seedUser(env);
     await env.DB.prepare('UPDATE users SET public_to_group = 1 WHERE id = ?').bind(a).run();
     const { deviceId: da } = await seedDevice(env, `ga-${a}@example.com`);
-    await seedSession(env, { userId: a, deviceId: da, totalTokens: 100, totalCost: 1, projectPath: '/secret', lastActivity: '2026-06-20T00:00:00.000Z' });
+    await seedSession(env, { userId: a, deviceId: da, totalCost: 1, projectPath: '/secret', lastActivity: '2026-06-20T00:00:00.000Z' });
     const { userId: b } = await seedUser(env); // opted out
     const { deviceId: dbid } = await seedDevice(env, `gb-${b}@example.com`);
-    await seedSession(env, { userId: b, deviceId: dbid, totalTokens: 9999, lastActivity: '2026-06-20T00:00:00.000Z' });
-    // viewer b (opted out) can still read the group overall view
-    const res = await asViewer(b, '/api/summary?scope=group');
+    await seedSession(env, { userId: b, deviceId: dbid, projectPath: '/mine', lastActivity: '2026-06-20T00:00:00.000Z' });
+    const res = await asViewer(b, '/api/usage?scope=group');
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { totals: { totalTokens: number }; byProject: unknown[] };
-    expect(body.totals.totalTokens).toBe(9999);
-    expect(body.byProject).not.toContainEqual(expect.objectContaining({ projectPath: '/secret' }));
-  });
-
-  it('scope=me (default) is unchanged and never leaks others', async () => {
-    const { userId } = await seedUser(env);
-    const { deviceId } = await seedDevice(env, `me-${userId}@example.com`);
-    await seedSession(env, { userId, deviceId, totalTokens: 7, projectPath: '/mine', lastActivity: '2026-06-20T00:00:00.000Z' });
-    const res = await asViewer(userId, '/api/summary');
-    const body = (await res.json()) as { totals: { totalTokens: number }; byProject: { projectPath: string }[] };
-    expect(body.totals.totalTokens).toBe(7);
-    expect(body.byProject.some((p) => p.projectPath === '/mine')).toBe(true);
+    const body = (await res.json()) as { totals: { sessions: number }; projects: { projectPath: string }[] };
+    expect(body.totals.sessions).toBe(1);
+    expect(body.projects.map((p) => p.projectPath)).toEqual(['/mine']);
   });
 
   it('sessions ignores scope=group and stays me-only', async () => {

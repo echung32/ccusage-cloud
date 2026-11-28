@@ -1,7 +1,7 @@
 import { SELF, env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { installJwks, mintToken } from './auth-fixture';
-import { seedDevice, seedSession } from './seed';
+import { seedBucket as seedBucketIn, seedDevice, seedSession, type Bucket } from './seed';
 import { usageQuery } from '../src/usage_query';
 import type { UsageQuery, UsageResponse } from '../src/usage_types';
 import { parseRateTable, serializeRateTable } from '../src/pricing';
@@ -31,58 +31,8 @@ async function addDevice(userId: string, label: string): Promise<string> {
   return deviceId;
 }
 
-interface Bucket {
-  fileKey?: string;
-  rev?: number;
-  source?: string;
-  hour?: string;
-  sessionId?: string;
-  model?: string;
-  speed?: string;
-  projectPath?: string;
-  input?: number;
-  cacheRead?: number;
-  cacheWrite5m?: number;
-  cacheWrite1h?: number;
-  output?: number;
-  requests?: number;
-}
-
-/** Inserts one `usage_hourly` row; `fileRev` (default: the row's rev) is the file's current rev. */
-async function seedBucket(userId: string, deviceId: string, b: Bucket, fileRev?: number) {
-  const fileKey = b.fileKey ?? 'f000000000000001';
-  const rev = b.rev ?? 1;
-  const source = b.source ?? 'claude';
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO usage_files (user_id, device_id, file_key, source, rev, hash, segs, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'h', 1, 0)
-       ON CONFLICT (user_id, device_id, file_key) DO UPDATE SET rev = excluded.rev`,
-    ).bind(userId, deviceId, fileKey, source, fileRev ?? rev),
-    env.DB.prepare(
-      `INSERT INTO usage_hourly (user_id, device_id, file_key, source, hour, session_id, model, speed, project_path,
-         input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, requests, rev, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)`,
-    ).bind(
-      userId,
-      deviceId,
-      fileKey,
-      source,
-      b.hour ?? '2026-09-10T12',
-      b.sessionId ?? 'S1',
-      b.model ?? 'claude-opus-4-8',
-      b.speed ?? 'standard',
-      b.projectPath ?? '/w/app',
-      b.input ?? 0,
-      b.cacheRead ?? 0,
-      b.cacheWrite5m ?? 0,
-      b.cacheWrite1h ?? 0,
-      b.output ?? 0,
-      b.requests ?? 1,
-      rev,
-    ),
-  ]);
-}
+const seedBucket = (userId: string, deviceId: string, b: Bucket, fileRev?: number) =>
+  seedBucketIn(env, userId, deviceId, b, fileRev);
 
 async function seedDaily(userId: string, deviceId: string, day: string, tokens: number, cost: number, source = 'claude') {
   await env.DB.prepare(
