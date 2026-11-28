@@ -6,7 +6,7 @@ import {
   fetchMock,
   waitOnExecutionContext,
 } from 'cloudflare:test';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import worker from '../src/index';
 import type { Env } from '../src/env';
 import { LITELLM_URL, loadRateTable, maybeRefreshForModels, refreshPrices } from '../src/prices';
@@ -89,6 +89,34 @@ describe('refreshPrices', () => {
     expect((await row())!.json.length).toBeLessThan(1_500_000);
   });
 
+  it('measures the size cap in UTF-8 bytes, keeping the old table', async () => {
+    await refreshPrices(env.DB, stubFetch().fn);
+    const old = (await row())!;
+    // 300 names of 2,500 CJK characters: 750k UTF-16 code units, but 2.25 MB of UTF-8.
+    const doc = litellmDoc();
+    for (let i = 0; i < 300; i++) {
+      doc[`${i}-${'模'.repeat(2_500)}`] = { mode: 'chat', input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 };
+    }
+    expect(await refreshPrices(env.DB, stubFetch(() => Response.json(doc)).fn)).toBe(false);
+    const r = (await row())!;
+    expect(r.json).toBe(old.json);
+    expect(r.fetched_at).toBe(old.fetched_at);
+  });
+
+  it('an older attempt finishing late does not overwrite a newer table', async () => {
+    let release!: (r: Response) => void;
+    const slow = refreshPrices(env.DB, stubFetch(() => new Promise<Response>((r) => (release = r))).fn);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(await refreshPrices(env.DB, stubFetch(() => Response.json(litellmDoc({ 'newer-model': sample['claude-sonnet-4-6'] }))).fn)).toBe(true);
+    const newer = (await row())!;
+    release(Response.json(litellmDoc({ 'older-model': sample['claude-sonnet-4-6'] })));
+    expect(await slow).toBe(false);
+    const r = (await row())!;
+    expect(r.json).toBe(newer.json);
+    expect(r.fetched_at).toBe(newer.fetched_at);
+    expect(lookupRate(await loadRateTable(env.DB), 'newer-model')).not.toBeNull();
+  });
+
   it('a fetch failure leaves the old table and updates attempted_at', async () => {
     await refreshPrices(env.DB, stubFetch().fn);
     const old = (await row())!;
@@ -135,6 +163,24 @@ describe('maybeRefreshForModels', () => {
     expect(fetch.urls).toHaveLength(1);
   });
 
+  it('concurrent calls claim the refresh atomically: one fetch', async () => {
+    const fetch = stubFetch();
+    await Promise.all([
+      maybeRefreshForModels(env.DB, ['new-model'], fetch.fn),
+      maybeRefreshForModels(env.DB, ['new-model'], fetch.fn),
+      maybeRefreshForModels(env.DB, ['other-model'], fetch.fn),
+    ]);
+    expect(fetch.urls).toHaveLength(1);
+
+    // The same once a stored table's last attempt has expired.
+    await env.DB.prepare('UPDATE price_table SET attempted_at = ?').bind(Date.now() - 2 * HOUR).run();
+    await Promise.all([
+      maybeRefreshForModels(env.DB, ['new-model'], fetch.fn),
+      maybeRefreshForModels(env.DB, ['new-model'], fetch.fn),
+    ]);
+    expect(fetch.urls).toHaveLength(2);
+  });
+
   it('fetches again once the last attempt is over an hour old', async () => {
     const fetch = stubFetch();
     await maybeRefreshForModels(env.DB, ['new-model'], fetch.fn);
@@ -160,12 +206,12 @@ describe('maybeRefreshForModels', () => {
 
 const LITELLM = new URL(LITELLM_URL);
 
-function mockLitellm(status = 200) {
+function mockLitellm() {
   fetchMock.activate();
   fetchMock
     .get(LITELLM.origin)
     .intercept({ path: LITELLM.pathname })
-    .reply(status, status === 200 ? litellmDoc() : 'down', { headers: { 'content-type': 'application/json' } });
+    .reply(200, litellmDoc(), { headers: { 'content-type': 'application/json' } });
 }
 
 describe('scheduled', () => {
@@ -210,27 +256,65 @@ describe('POST /ingest/usage price refresh', () => {
     });
   }
 
-  /** The refresh runs after the response, so wait for its write. */
-  async function waitForAttempt() {
-    for (let i = 0; i < 100 && (await row()) === null; i++) await new Promise((r) => setTimeout(r, 10));
-    return row();
+  async function until(done: () => boolean | Promise<boolean>, what: string) {
+    for (let i = 0; i < 200; i++) {
+      if (await done()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`timed out waiting for ${what}`);
   }
 
-  it('refreshes in the background when it sees an unlisted model', async () => {
-    mockLitellm();
-    const res = await ingest('claude-opus-4-8');
+  /**
+   * Holds the worker's LiteLLM fetch open until `release`, so a test can see the ingest answer
+   * while the refresh is still in flight. The worker shares the test isolate's global `fetch`.
+   * The Response is built inside the worker's request: a body made in the test's context can't
+   * be read there.
+   */
+  function holdLitellm() {
+    let release!: (r: { status: number; body: unknown }) => void;
+    const held = new Promise<{ status: number; body: unknown }>((r) => (release = r));
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      expect(String(input instanceof Request ? input.url : input)).toBe(LITELLM_URL);
+      const { status, body } = await held;
+      return Response.json(body, { status });
+    });
+    return { spy, release };
+  }
+
+  const logs = () => logSpy.mock.calls.map((c) => String(c[0]));
+  let logSpy: MockInstance<typeof console.log>;
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, 'log');
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('answers the ingest while the refresh is still in flight, then stores the table', async () => {
+    const { spy, release } = holdLitellm();
+    const res = await Promise.race([
+      ingest('claude-opus-4-8'),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('the ingest waited for the refresh')), 2_000)),
+    ]);
     expect(res.status).toBe(200);
     expect((await res.json()) as unknown).toEqual({ files: [{ fileKey: '00000000000000aa', seg: 0, accepted: true }] });
-    for (let i = 0; i < 100 && ((await row())?.fetched_at ?? 0) === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    await until(() => spy.mock.calls.length === 1, 'the refresh fetch');
+    expect((await row())!.fetched_at).toBe(0);
+
+    release({ status: 200, body: litellmDoc() });
+    await until(async () => ((await row())?.fetched_at ?? 0) > 0, 'the stored table');
     expect(lookupRate(await loadRateTable(env.DB), 'claude-opus-4-8')).not.toBeNull();
   });
 
   it('a failing refresh does not fail the ingest', async () => {
-    mockLitellm(503);
+    const { spy, release } = holdLitellm();
     const res = await ingest('brand-new-model');
     expect(res.status).toBe(200);
     expect(((await res.json()) as { files: unknown[] }).files).toHaveLength(1);
-    const r = await waitForAttempt();
-    expect(r?.fetched_at).toBe(0);
+    await until(() => spy.mock.calls.length === 1, 'the refresh fetch');
+
+    release({ status: 503, body: 'down' });
+    await until(() => logs().some((l) => l.includes('prices_refresh_failed')), 'the refresh to finish');
+    const r = (await row())!;
+    expect(r.fetched_at).toBe(0);
+    expect(r.attempted_at).toBeGreaterThan(0);
   });
 });

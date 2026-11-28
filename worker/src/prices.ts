@@ -29,55 +29,89 @@ export async function loadRateTable(db: D1Database): Promise<RateTable> {
 }
 
 /**
- * Fetches LiteLLM and stores the parsed table. Records the attempt first, so concurrent
- * ingest-triggered refreshes back off, and keeps the old table on any failure.
+ * Claims a refresh attempt by writing `attempted_at`. With `staleBefore`, the claim succeeds only
+ * if no row exists or the stored attempt is older than that, so of several concurrent
+ * ingest-triggered refreshes exactly one fetches. D1 runs each statement atomically.
  */
-export async function refreshPrices(db: D1Database, fetchFn: typeof fetch = (input, init) => fetch(input, init)): Promise<boolean> {
-  const now = Date.now();
-  await db
+async function claimAttempt(db: D1Database, now: number, staleBefore?: number): Promise<boolean> {
+  const result = await db
     .prepare(
       `INSERT INTO price_table (id, json, fetched_at, attempted_at) VALUES (1, ?1, 0, ?2)
-       ON CONFLICT (id) DO UPDATE SET attempted_at = excluded.attempted_at`,
+       ON CONFLICT (id) DO UPDATE SET attempted_at = excluded.attempted_at
+       WHERE ?3 IS NULL OR price_table.attempted_at < ?3`,
     )
-    .bind(serializeRateTable(new Map()), now)
+    .bind(serializeRateTable(new Map()), now, staleBefore ?? null)
     .run();
+  return result.meta.changes > 0;
+}
 
-  let json: string;
+/** Fetches and validates the table; null (logged) on any failure. */
+async function fetchTableJson(fetchFn: typeof fetch): Promise<string | null> {
   try {
     const res = await fetchFn(LITELLM_URL);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const table = parseRateTable(await res.json());
     if (table.size < MIN_PRICED_MODELS) throw new Error(`only ${table.size} priced models`);
-    json = serializeRateTable(table);
-    if (json.length > MAX_TABLE_BYTES) throw new Error(`table is ${json.length} bytes`);
+    const json = serializeRateTable(table);
+    // D1 measures the row in UTF-8 bytes, not UTF-16 code units.
+    const bytes = new TextEncoder().encode(json).byteLength;
+    if (bytes > MAX_TABLE_BYTES) throw new Error(`table is ${bytes} bytes`);
+    return json;
   } catch (err) {
     safeLog('prices_refresh_failed', { error: err instanceof Error ? err.message : String(err) });
-    return false;
+    return null;
   }
-
-  await db.prepare('UPDATE price_table SET json = ?1, fetched_at = ?2 WHERE id = 1').bind(json, now).run();
-  return true;
 }
 
 /**
- * Refreshes when some model is unlisted and the last attempt is over an hour old. Runs after the
- * ingest response, so it never throws.
+ * Publishes a table fetched by the attempt that started at `startedAt`, unless a table from a
+ * later attempt is already stored (so `fetched_at` never moves backwards).
+ */
+async function publish(db: D1Database, json: string, startedAt: number): Promise<boolean> {
+  const result = await db
+    .prepare('UPDATE price_table SET json = ?1, fetched_at = ?2 WHERE id = 1 AND fetched_at < ?2')
+    .bind(json, startedAt)
+    .run();
+  return result.meta.changes > 0;
+}
+
+const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
+
+/**
+ * Fetches LiteLLM and stores the parsed table; true if it was stored. Always records the attempt
+ * first, and keeps the old table on any failure.
+ */
+export async function refreshPrices(db: D1Database, fetchFn: typeof fetch = defaultFetch): Promise<boolean> {
+  const startedAt = Date.now();
+  await claimAttempt(db, startedAt);
+  const json = await fetchTableJson(fetchFn);
+  return json !== null && (await publish(db, json, startedAt));
+}
+
+/**
+ * Refreshes when some model is unlisted and the last attempt is over an hour old; concurrent calls
+ * claim the attempt atomically, so only one fetches. Runs after the ingest response, so it never
+ * throws.
  */
 export async function maybeRefreshForModels(
   db: D1Database,
   models: string[],
-  fetchFn?: typeof fetch,
+  fetchFn: typeof fetch = defaultFetch,
 ): Promise<void> {
   try {
     if (models.length === 0) return;
+    const startedAt = Date.now();
+    const staleBefore = startedAt - REFRESH_INTERVAL_MS;
     // The cheap check first: most ingests land within the hour after some attempt.
     const row = await db.prepare('SELECT attempted_at FROM price_table WHERE id = 1').first<{ attempted_at: number }>();
-    if (row !== null && Date.now() - row.attempted_at < REFRESH_INTERVAL_MS) return;
+    if (row !== null && row.attempted_at >= staleBefore) return;
     const table = await loadRateTable(db);
     const unlisted = models.filter((m) => isUnlistedModel(table, m));
     if (unlisted.length === 0) return;
+    if (!(await claimAttempt(db, startedAt, staleBefore))) return;
     safeLog('prices_refresh_unlisted', { models: unlisted.slice(0, 10) });
-    await refreshPrices(db, fetchFn);
+    const json = await fetchTableJson(fetchFn);
+    if (json !== null) await publish(db, json, startedAt);
   } catch (err) {
     safeLog('prices_refresh_error', { error: err instanceof Error ? err.message : String(err) });
   }

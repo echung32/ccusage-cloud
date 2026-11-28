@@ -75,6 +75,26 @@ describe('priceGroup', () => {
     expect(short.byType.output).toBeCloseTo(30, 9);
   });
 
+  it('with several thresholds, the highest exceeded one applies (R36)', () => {
+    const t = parseRateTable({
+      multi: {
+        mode: 'chat',
+        input_cost_per_token: 1e-6,
+        output_cost_per_token: 2e-6,
+        input_cost_per_token_above_200k_tokens: 4e-6,
+        input_cost_per_token_above_100k_tokens: 2e-6,
+      },
+    });
+    const multi = lookupRate(t, 'multi')!;
+    expect(multi.tiers?.map((x) => x.thresholdTokens)).toEqual([100_000, 200_000]);
+    expect(priceGroup(multi, 'standard', tokens({ input: 300_000 })).costUsd).toBeCloseTo(1.2, 9);
+    expect(priceGroup(multi, 'standard', tokens({ input: 150_000 })).costUsd).toBeCloseTo(0.3, 9);
+    expect(priceGroup(multi, 'standard', tokens({ input: 50_000 })).costUsd).toBeCloseTo(0.05, 9);
+    const back = lookupRate(deserializeRateTable(serializeRateTable(t)), 'multi')!;
+    expect(back).toEqual(multi);
+    expect(priceGroup(back, 'standard', tokens({ input: 300_000 })).costUsd).toBeCloseTo(1.2, 9);
+  });
+
   it('a long-context priority request without a priority tier keeps the priority rate', () => {
     const p = priceGroup(rate('gpt-5.5'), 'fast', tokens({ input: 300_000, requests: 1 }));
     expect(p.byType.input).toBeCloseTo(300_000 * 1.25e-5, 9);
@@ -95,6 +115,30 @@ describe('rate fallbacks', () => {
     });
     expect(lookupRate(t, 'plain-model')!.standard).toEqual({ input: 2e-6, output: 8e-6, cacheRead: 2e-6, cacheWrite5m: 2e-6, cacheWrite1h: 2e-6 });
     expect(lookupRate(t, 'five-minute-only')!.standard.cacheWrite1h).toBe(1.5e-6);
+  });
+
+  it('a missing 1h write falls back to the 5m write of the same speed and tier', () => {
+    const t = parseRateTable({
+      m: {
+        mode: 'chat',
+        input_cost_per_token: 1e-6,
+        output_cost_per_token: 5e-6,
+        cache_creation_input_token_cost: 1.25e-6,
+        cache_creation_input_token_cost_above_1hr: 2e-6,
+        input_cost_per_token_priority: 2e-6,
+        output_cost_per_token_priority: 1e-5,
+        cache_creation_input_token_cost_priority: 3e-6,
+        input_cost_per_token_above_200k_tokens: 2e-6,
+        output_cost_per_token_above_200k_tokens: 1e-5,
+        cache_creation_input_token_cost_above_200k_tokens: 4e-6,
+      },
+    });
+    const m = lookupRate(t, 'm')!;
+    // 100k per request: below the tier.
+    expect(priceGroup(m, 'standard', tokens({ cacheWrite1h: M, requests: 10 })).costUsd).toBeCloseTo(2, 9);
+    expect(priceGroup(m, 'fast', tokens({ cacheWrite1h: M, requests: 10 })).costUsd).toBeCloseTo(3, 9);
+    // 300k in one request: the tier's own 5m write applies.
+    expect(priceGroup(m, 'standard', tokens({ cacheWrite1h: 300_000 })).costUsd).toBeCloseTo(1.2, 9);
   });
 
   it('ultrafast uses the _ultrafast fields, else standard', () => {

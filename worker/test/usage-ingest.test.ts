@@ -1,8 +1,19 @@
 import { SELF, env } from 'cloudflare:test';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { ingestUsageFiles, INGEST_STATEMENTS } from '../src/usage_ingest';
 import type { UsageFilePayload } from '../src/schema';
 import { seedDevice, seedSession } from './seed';
+
+// These tests ingest the unlisted model `claude-x`. A price refresh attempted just now keeps the
+// route's background refresh (tested in prices.test.ts) from firing in every one of them.
+beforeEach(async () => {
+  await env.DB.prepare(
+    `INSERT INTO price_table (id, json, fetched_at, attempted_at) VALUES (1, '{"v":1,"m":{}}', 0, ?1)
+     ON CONFLICT (id) DO UPDATE SET attempted_at = ?1`,
+  )
+    .bind(Date.now())
+    .run();
+});
 
 let keyCounter = 0;
 /** A fresh 16-hex file key. */

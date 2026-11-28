@@ -1,9 +1,9 @@
 // Ported from pingdotgg/t3code apps/server/src/usage/usagePricing.ts@d0717f7 (MIT, Copyright (c) T3 Tools Inc.)
 //
 // Changes from T3: no override tables or provider-reported costs; only `chat` and `responses`
-// entries are kept; a model carries one context tier (the lowest threshold) instead of a list;
-// fast and ultrafast rates are resolved at parse time, so every speed always has a rate; and the
-// table serializes to a compact JSON row for D1.
+// entries are kept; a missing 1-hour write rate is always that speed and tier's 5-minute rate
+// (T3 scales the standard ratio); fast and ultrafast rates are resolved at parse time, so every
+// speed always has a rate; and the table serializes to a compact JSON row for D1.
 
 export type Speed = 'standard' | 'fast' | 'ultrafast';
 
@@ -18,11 +18,19 @@ export interface TokenRates {
 }
 
 /** A request whose average prompt exceeds `thresholdTokens` bills every token at the tier. */
+export interface TierRate {
+  thresholdTokens: number;
+  standard: TokenRates;
+  fast: TokenRates;
+  ultrafast: TokenRates;
+}
+
 export interface ModelRate {
   standard: TokenRates;
   fast: TokenRates;
   ultrafast: TokenRates;
-  tier?: { thresholdTokens: number; standard: TokenRates; fast: TokenRates; ultrafast: TokenRates };
+  /** Sorted by ascending threshold; the highest exceeded one applies (R36). Often empty. */
+  tiers: TierRate[];
 }
 
 export type RateTable = Map<string, ModelRate>;
@@ -52,7 +60,8 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-// Missing cache rates fall back to input pricing, and a missing 1-hour write rate to the 5-minute one.
+// Missing cache rates fall back to input pricing, scaled like the standard rates when this is a
+// speed or tier variant. A missing 1-hour write rate is this variant's own 5-minute rate.
 function readTokenRates(
   entry: LiteLlmEntry,
   suffix: string,
@@ -62,16 +71,16 @@ function readTokenRates(
   const input = finiteNumber(entry[`input_cost_per_token${suffix}`]);
   const output = finiteNumber(entry[`output_cost_per_token${suffix}`]) ?? outputFallback ?? null;
   if (input === null || output === null) return null;
-  const cacheRate = (name: string, field: 'cacheRead' | 'cacheWrite5m' | 'cacheWrite1h', fallback = input) =>
+  const cacheRate = (name: string, field: 'cacheRead' | 'cacheWrite5m') =>
     finiteNumber(entry[`${name}${suffix}`]) ??
-    (standard !== undefined && standard.input > 0 ? (standard[field] / standard.input) * input : fallback);
+    (standard !== undefined && standard.input > 0 ? (standard[field] / standard.input) * input : input);
   const cacheWrite5m = cacheRate('cache_creation_input_token_cost', 'cacheWrite5m');
   return {
     input,
     output,
     cacheRead: cacheRate('cache_read_input_token_cost', 'cacheRead'),
     cacheWrite5m,
-    cacheWrite1h: cacheRate('cache_creation_input_token_cost_above_1hr', 'cacheWrite1h', cacheWrite5m),
+    cacheWrite1h: finiteNumber(entry[`cache_creation_input_token_cost_above_1hr${suffix}`]) ?? cacheWrite5m,
   };
 }
 
@@ -210,25 +219,20 @@ function mergeAliasRate(a: ParsedRate, b: ParsedRate): ParsedRate | null {
 
 // T3's `ratesAt`, resolved ahead of time: no fast or ultrafast rate means standard, and a tier
 // without the requested speed keeps the base rate for that speed, else the tier's standard rate.
-//
-// T3 keeps every tier; this keeps the lowest threshold, so a long prompt is never priced at base.
-// LiteLLM lists more than one tier only for a handful of resellers' models.
 function resolveSpeeds(rate: ParsedRate): ModelRate {
-  const resolved: ModelRate = {
+  return {
     standard: rate.standard,
     fast: rate.fast ?? rate.standard,
     ultrafast: rate.ultrafast ?? rate.standard,
+    tiers: rate.contextTiers
+      .map((tier) => ({
+        thresholdTokens: tier.thresholdTokens,
+        standard: tier.rate.standard,
+        fast: tier.rate.fast ?? rate.fast ?? tier.rate.standard,
+        ultrafast: tier.rate.ultrafast ?? rate.ultrafast ?? tier.rate.standard,
+      }))
+      .reverse(),
   };
-  const tier = rate.contextTiers[rate.contextTiers.length - 1];
-  if (tier !== undefined) {
-    resolved.tier = {
-      thresholdTokens: tier.thresholdTokens,
-      standard: tier.rate.standard,
-      fast: tier.rate.fast ?? rate.fast ?? tier.rate.standard,
-      ultrafast: tier.rate.ultrafast ?? rate.ultrafast ?? tier.rate.standard,
-    };
-  }
-  return resolved;
 }
 
 // --- Lookup ---
@@ -309,7 +313,8 @@ export interface GroupTokens {
 
 function ratesAt(rate: ModelRate, speed: Speed, t: GroupTokens): TokenRates {
   const prompt = (t.input + t.cacheRead + t.cacheWrite5m + t.cacheWrite1h) / Math.max(1, t.requests);
-  const tiered = rate.tier !== undefined && prompt > rate.tier.thresholdTokens ? rate.tier : rate;
+  let tiered: ModelRate | TierRate = rate;
+  for (const tier of rate.tiers) if (prompt > tier.thresholdTokens) tiered = tier;
   return tiered[speed];
 }
 
@@ -341,9 +346,10 @@ export function priceGroup(rate: ModelRate, speed: Speed, t: GroupTokens): Price
 
 // --- Storage: one compact JSON row ---
 //
-// { "v": 1, "m": { "<key>": { "s": R, "f"?: R, "u"?: R, "t"?: { "k": threshold, "s": R, "f"?: R, "u"?: R } } } }
-// where R is [input, output, cacheRead, cacheWrite5m, cacheWrite1h]. "f" and "u" are left out
-// when equal to that block's "s".
+// { "v": 1, "m": { "<key>": { "s": R, "f"?: R, "u"?: R, "t"?: [{ "k": threshold, "s": R, "f"?: R, "u"?: R }, ...] } } }
+// where R is [input, output, cacheRead, cacheWrite5m, cacheWrite1h] and "t" lists the tiers in
+// ascending threshold order. "f" and "u" are left out when equal to that block's "s", and "t"
+// when there are no tiers.
 
 const FORMAT_VERSION = 1;
 
@@ -354,7 +360,7 @@ interface PackedSpeeds {
   u?: Packed;
 }
 interface PackedRate extends PackedSpeeds {
-  t?: PackedSpeeds & { k: number };
+  t?: Array<PackedSpeeds & { k: number }>;
 }
 
 function pack(r: TokenRates): Packed {
@@ -372,7 +378,7 @@ export function serializeRateTable(t: RateTable): string {
   const m: Record<string, PackedRate> = {};
   for (const [key, rate] of t) {
     const packed: PackedRate = packSpeeds(rate);
-    if (rate.tier !== undefined) packed.t = { k: rate.tier.thresholdTokens, ...packSpeeds(rate.tier) };
+    if (rate.tiers.length > 0) packed.t = rate.tiers.map((tier) => ({ k: tier.thresholdTokens, ...packSpeeds(tier) }));
     m[key] = packed;
   }
   return JSON.stringify({ v: FORMAT_VERSION, m });
@@ -394,6 +400,22 @@ function unpackSpeeds(value: unknown): { standard: TokenRates; fast: TokenRates;
   return { standard, fast, ultrafast };
 }
 
+/** The stored tiers, or null if malformed or out of ascending order. */
+function unpackTiers(value: unknown): TierRate[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const tiers: TierRate[] = [];
+  for (const raw of value) {
+    const speeds = unpackSpeeds(raw);
+    if (speeds === null) return null;
+    const k = finiteNumber((raw as Record<string, unknown>)['k']);
+    const previous = tiers[tiers.length - 1];
+    if (k === null || (previous !== undefined && k <= previous.thresholdTokens)) return null;
+    tiers.push({ thresholdTokens: k, ...speeds });
+  }
+  return tiers;
+}
+
 /** A malformed row reads as an empty table (everything unpriced) until the next refresh. */
 export function deserializeRateTable(s: string): RateTable {
   const table: RateTable = new Map();
@@ -408,16 +430,9 @@ export function deserializeRateTable(s: string): RateTable {
   if (v !== FORMAT_VERSION || typeof m !== 'object' || m === null) return table;
   for (const [key, raw] of Object.entries(m as Record<string, unknown>)) {
     const speeds = unpackSpeeds(raw);
-    if (speeds === null) continue;
-    const rate: ModelRate = speeds;
-    const t = (raw as Record<string, unknown>)['t'];
-    if (t !== undefined) {
-      const tierSpeeds = unpackSpeeds(t);
-      const k = finiteNumber((t as Record<string, unknown> | null)?.['k']);
-      if (tierSpeeds === null || k === null) continue;
-      rate.tier = { thresholdTokens: k, ...tierSpeeds };
-    }
-    table.set(key, rate);
+    const tiers = unpackTiers((raw as Record<string, unknown>)['t']);
+    if (speeds === null || tiers === null) continue;
+    table.set(key, { ...speeds, tiers });
   }
   return table;
 }
