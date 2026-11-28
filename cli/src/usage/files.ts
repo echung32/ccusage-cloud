@@ -133,7 +133,9 @@ function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn 
       sameHead = head.length >= prevLength && headHash(head.subarray(0, prevLength)) === prev.head;
       if (sameHead && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return { kind: 'unchanged' };
     }
-    const append = prev !== null && sameHead && st.size >= prev.offset;
+    // Only growth is an append: a file that changed without growing (an in-place correction past
+    // the head, or a truncation) is read whole.
+    const append = prev !== null && sameHead && st.size > prev.size;
     const start = append ? prev.offset : 0;
     const { lines, consumed } = splitComplete(readRange(fd, start, st.size - start));
     return {

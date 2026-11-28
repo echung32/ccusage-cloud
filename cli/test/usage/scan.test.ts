@@ -541,6 +541,26 @@ describe('scanAll', () => {
     expect(server.get(fileKeyOf(b))).toEqual([]);
   });
 
+  it('I5: a same-size correction past the head is re-read and replaces the server total', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    const line = (input: number) =>
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-07-24T10:05:00.000Z',
+        sessionId: 'sess-1',
+        cwd: '/Users/x/repo',
+        requestId: 'req-a',
+        message: { id: 'msg-a', model: 'claude-x', usage: { input_tokens: input, output_tokens: 1 } },
+      });
+    writeFileSync(f, `${line(44)}\n`);
+    setMtime(f, Date.parse('2026-07-24T10:06:00Z'));
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 44, output: 1, requests: 1 });
+    writeFileSync(f, `${line(88)}\n`);
+    setMtime(f, Date.parse('2026-07-24T10:07:00Z'));
+    expect(sync(l)).toEqual({ input: 88, output: 1, requests: 1 });
+  });
+
   it('a rewritten Claude file is reset and re-read', () => {
     const f = join(claudeDir(), 'sess-1.jsonl');
     writeFileSync(f, `${claudeLine('a', 5)}\n${claudeLine('b', 5)}\n`);

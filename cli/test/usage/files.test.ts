@@ -143,6 +143,20 @@ describe('readNewLines', () => {
     if (r2.kind === 'full') expect(r2.lines).toEqual(['{"z":9}']);
   });
 
+  it('I5: a same-size correction past the head, with a newer mtime, is read whole', () => {
+    const f = join(dir, 'a.jsonl');
+    const line = (input: number) => `{"padding":"${'x'.repeat(80)}","input":${input}}\n`;
+    writeFileSync(f, line(44));
+    utimesSync(f, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+    const r1 = readNewLines(f, null);
+    if (r1.kind !== 'full') throw new Error();
+    writeFileSync(f, line(88)); // same length, same first 64 bytes
+    utimesSync(f, new Date(1_700_000_005_000), new Date(1_700_000_005_000));
+    const r2 = readNewLines(f, r1.cursor);
+    expect(r2.kind).toBe('full');
+    if (r2.kind === 'full') expect(r2.lines).toEqual([line(88).trimEnd()]);
+  });
+
   it('returns full when truncated', () => {
     const f = join(dir, 'a.jsonl');
     writeFileSync(f, '{"a":1}\n{"a":2}\n');
