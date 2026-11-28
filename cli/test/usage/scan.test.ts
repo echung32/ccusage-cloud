@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
@@ -450,7 +450,7 @@ describe('scanAll', () => {
     expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
     expect(server.get(fileKeyOf(b))).toEqual([]);
     expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
-    expect(l.rederiveGroups()).toEqual([]);
+    expect(l.rederivePending()).toBe(false);
   });
 
   it.skipIf(!canChmod)('R25 (review 5): a directory whose listing fails keeps its pending re-derive', () => {
@@ -468,16 +468,16 @@ describe('scanAll', () => {
     } finally {
       chmodSync(b, 0o644);
     }
-    expect(l.rederiveGroups()).toEqual([[dir]]);
+    expect(l.rederivePending()).toBe(true);
     chmodSync(dir, 0o000);
     try {
       expect(scanAll(l, opts).filesRead).toBe(0); // nothing listed
-      expect(l.rederiveGroups()).toEqual([[dir]]);
+      expect(l.rederivePending()).toBe(true);
     } finally {
       chmodSync(dir, 0o755);
     }
     expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
-    expect(l.rederiveGroups()).toEqual([]);
+    expect(l.rederivePending()).toBe(false);
   });
 
   it.each([
@@ -503,7 +503,7 @@ describe('scanAll', () => {
     expect(serverTotals()).toEqual({ input: 2, output: 17, requests: 2 });
   });
 
-  it('R24 (review 4): tombstone expiry re-derives its directory in the same scan', () => {
+  it('I2 (R46): after a tombstone expires, the deleted owner keeps the single count on the server', () => {
     const dir = claudeDir();
     const a = join(dir, 'a.jsonl');
     const b = join(dir, 'b.jsonl');
@@ -513,13 +513,107 @@ describe('scanAll', () => {
     const l = new Ledger();
     expect(sync(l, { ...opts, now })).toEqual({ input: 2, output: 12, requests: 2 });
     unlinkSync(a);
+    expect(sync(l, { ...opts, now })).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS - 1 })).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2); // the copy stays suppressed
+    expect(l.ownsKey(b, 'msg-k:req-k')).toBe(false);
+    expect(l.rederivePending()).toBe(false);
+    // Rewritten (so re-read whole) much later: still suppressed.
+    writeFileSync(b, `\n${claudeLine('x', 2)}\n${claudeLine('k', 10)}\n`);
+    expect(sync(l, { ...opts, now: now + 3 * TOMBSTONE_MS })).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(scanAll(l, { ...opts, now: now + 3 * TOMBSTONE_MS }).filesRead).toBe(0);
+  });
+
+  it('R46: an expired owner drops the keys that no live file holds', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    const path = join(home, 'ledger.json');
+    writeFileSync(a, `${claudeLine('k', 10)}\n${claudeLine('only-a', 3)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n${claudeLine('only-b', 4)}\n`);
+    const now = Date.parse('2026-11-01T00:00:00Z');
+    const l = new Ledger();
+    const totals = { input: 3, output: 17, requests: 3 };
+    expect(sync(l, { ...opts, now })).toEqual(totals);
+    unlinkSync(a);
     sync(l, { ...opts, now });
-    sync(l, { ...opts, now: now + TOMBSTONE_MS - 1 });
-    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2); // still suppressed
-    sync(l, { ...opts, now: now + TOMBSTONE_MS });
-    expect(sumOf(server.get(fileKeyOf(b))!)).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual(totals);
+    const retired = () => {
+      l.save(path);
+      return (JSON.parse(readFileSync(path, 'utf8')) as { retired?: Record<string, string> }).retired;
+    };
+    expect(Object.keys(retired() ?? {})).toEqual([a]);
+    expect(Buffer.from(retired()![a]!, 'base64')).toHaveLength(8); // only k, which b holds
+    // b goes too; when its own tombstone expires, the re-derive finds k in no live file.
+    unlinkSync(b);
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual(totals);
+    expect(sync(l, { ...opts, now: now + 2 * TOMBSTONE_MS })).toEqual(totals);
+    expect(retired()).toBeUndefined();
+  });
+
+  it('R46: a file restored after its tombstone expired takes its keys back', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
+    const now = Date.parse('2026-11-01T00:00:00Z');
+    const l = new Ledger();
+    sync(l, { ...opts, now });
+    unlinkSync(a);
+    sync(l, { ...opts, now });
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual({ input: 2, output: 12, requests: 2 });
+    // Back at the same path (so over the same server rows) without k: the copy counts k now.
+    writeFileSync(a, `${claudeLine('y', 1)}\n`);
+    expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual({ input: 3, output: 13, requests: 3 });
     expect(l.ownsKey(b, 'msg-k:req-k')).toBe(true);
-    expect(scanAll(l, { ...opts, now: now + TOMBSTONE_MS }).filesRead).toBe(0);
+  });
+
+  it('I3 (R47): an owner cleared in one Claude directory lets a copy in another take over', () => {
+    const env = { CLAUDE_CONFIG_DIR: `${join(home, 'c1')},${join(home, 'c2')}` };
+    const o = { ...opts, env };
+    const d1 = join(home, 'c1', 'projects', '-Users-x-repo');
+    const d2 = join(home, 'c2', 'projects', '-Users-x-repo');
+    mkdirSync(d1, { recursive: true });
+    mkdirSync(d2, { recursive: true });
+    const a = join(d1, 'a.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(join(d2, 'b.jsonl'), `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
+    const l = new Ledger();
+    expect(sync(l, o)).toEqual({ input: 2, output: 12, requests: 2 });
+    writeFileSync(a, '{"type":"user"}\n');
+    expect(sync(l, o)).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(sync(l, o)).toEqual({ input: 2, output: 12, requests: 2 });
+  });
+
+  it.skipIf(!canChmod)('R47: a pending re-derive also reads a known file whose root this scan omits', () => {
+    const c1 = join(home, 'c1');
+    const c2 = join(home, 'c2');
+    const both = { ...opts, env: { CLAUDE_CONFIG_DIR: `${c1},${c2}` } };
+    const d1 = join(c1, 'projects', '-Users-x-repo');
+    const d2 = join(c2, 'projects', '-Users-x-repo');
+    mkdirSync(d1, { recursive: true });
+    mkdirSync(d2, { recursive: true });
+    const a = join(d1, 'a.jsonl');
+    const b = join(d2, 'b.jsonl');
+    writeFileSync(a, `${claudeLine('x', 1)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    expect(sync(l, both)).toEqual({ input: 2, output: 11, requests: 2 });
+    appendFileSync(a, `${claudeLine('k', 99)}\n`); // the earlier file gets a copy of b's key
+    chmodSync(b, 0o000);
+    try {
+      expect(sync(l, both)).toEqual({ input: 2, output: 11, requests: 2 });
+    } finally {
+      chmodSync(b, 0o644);
+    }
+    expect(l.rederivePending()).toBe(true);
+    // c1 is left out of this scan; a is still read at its known path.
+    expect(sync(l, { ...opts, env: { CLAUDE_CONFIG_DIR: c2 } })).toEqual({ input: 2, output: 100, requests: 2 });
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+    expect(l.rederivePending()).toBe(false);
+    expect(sync(l, both)).toEqual({ input: 2, output: 100, requests: 2 });
   });
 
   it('R24 (review 4): an empty file deleted and restored keeps its discovery order', () => {

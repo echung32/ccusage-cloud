@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { configDir } from '../config.js';
 import { redactPath } from '../redact.js';
 import type { CodexState } from './codex.js';
@@ -10,7 +10,6 @@ import {
   CHANNELS,
   emptyState,
   HASH_BYTES,
-  mergeRederiveGroup,
   parseBucketKey,
   readState,
   writeState,
@@ -108,10 +107,12 @@ function addBucket(into: Record<string, FileBucket>, key: string, b: FileBucket)
 
 export class Ledger {
   private state: LedgerState = emptyState();
-  /** Claude dedupe key hash → owning file id, live or tombstoned. */
+  /** Claude dedupe key hash → owning file id, live, tombstoned or retired. */
   private owners = new Map<string, string>();
   /** fileKey → file id, for live entries. */
   private byFileKey = new Map<string, string>();
+  /** Retired keys a read has met in a live file since the current re-derive pass began (R46). */
+  private retiredHits = new Set<string>();
 
   /** A missing ledger is empty; a malformed one is moved to `.bak` and replaced by an empty one. */
   static load(path: string): Ledger {
@@ -122,6 +123,7 @@ export class Ledger {
       ledger.byFileKey.set(fileKeyOf(id), id);
     }
     for (const [id, t] of Object.entries(ledger.state.tombstones)) ledger.claim(id, hashesOf(t.ownedKeys));
+    for (const [id, keys] of Object.entries(ledger.state.retired)) ledger.claim(id, hashesOf(keys));
     return ledger;
   }
 
@@ -163,12 +165,15 @@ export class Ledger {
   /**
    * Registers a file at discovery, so its seq reflects first sight even if it can't be read yet.
    * The placeholder has no buckets (never dirty) and needs a whole-file read. A file that comes
-   * back within the tombstone window revives its seq, acknowledged hash and owned keys.
+   * back within the tombstone window revives its seq, acknowledged hash and owned keys; one that
+   * comes back later takes back its retired keys (R46), so its first read releases any it lost.
    */
   discover(fileId: string, source: Source, path: string): void {
     if (this.state.files[fileId]) return;
     const tombstone = this.state.tombstones[fileId];
+    const retired = this.state.retired[fileId];
     delete this.state.tombstones[fileId];
+    delete this.state.retired[fileId];
     this.state.files[fileId] = {
       source,
       path,
@@ -177,7 +182,7 @@ export class Ledger {
       buckets: null,
       billed: 0,
       ackedHash: tombstone?.ackedHash ?? EMPTY_HASH,
-      ownedKeys: tombstone?.ownedKeys ?? '',
+      ownedKeys: tombstone?.ownedKeys ?? retired ?? '',
       needsFullRead: true,
     };
     this.byFileKey.set(fileKeyOf(fileId), fileId);
@@ -196,8 +201,8 @@ export class Ledger {
 
   /**
    * Live files seen later than `fileId` that own keys among these records: first-wins is out of
-   * order. A tombstoned owner is never returned: within its window it stays the owner whatever its
-   * seq, so its copies stay suppressed and there is nothing to re-derive.
+   * order. A tombstoned or retired owner is never returned: it stays the owner whatever its seq,
+   * so its copies stay suppressed and there is nothing to re-derive.
    */
   laterOwners(fileId: string, records: UsageRecord[]): string[] {
     const seq = this.seqOf(fileId);
@@ -212,26 +217,47 @@ export class Ledger {
     return [...out];
   }
 
-  /** Groups of directories with a pending ownership re-derive (R23, R25), persisted across scans. */
-  rederiveGroups(): string[][] {
-    return this.state.rederive.map((g) => [...g]);
+  /** Whether a re-derive of every Claude file's ownership is pending (R47), persisted across scans. */
+  rederivePending(): boolean {
+    return this.state.rederive;
   }
 
-  /** Marks directories linked by one claim (or a single directory) as one re-derive group. */
-  markRederive(dirs: string[]): void {
-    this.state.rederive = mergeRederiveGroup(this.state.rederive, dirs);
+  /** Any change to Claude ownership re-derives all of it: releases and late claims are rare (R47). */
+  markRederive(): void {
+    this.state.rederive = true;
   }
 
-  /** After a re-derive pass: clears every group none of whose directories is `incomplete`. */
-  settleRederive(incomplete: Set<string>): void {
-    this.state.rederive = this.state.rederive.filter((g) => g.some((d) => incomplete.has(d)));
+  /** Starts a re-derive pass: retired keys met from here on are the ones live files hold. */
+  beginRederive(): void {
+    this.retiredHits.clear();
+  }
+
+  /**
+   * Ends a re-derive pass. A complete one (every live Claude file read) clears the flag and keeps
+   * only the retired keys some live file held (R46); an incomplete one leaves both for next time.
+   */
+  settleRederive(complete: boolean): void {
+    if (!complete) return;
+    this.state.rederive = false;
+    for (const [id, keys] of Object.entries(this.state.retired)) {
+      const kept = hashesOf(keys).filter((h) => this.retiredHits.has(h));
+      this.release(id, keys);
+      if (kept.length === 0) {
+        delete this.state.retired[id];
+        continue;
+      }
+      this.state.retired[id] = packHashes(kept);
+      this.claim(id, kept);
+    }
+    this.retiredHits.clear();
   }
 
   /**
    * A whole-file read: replaces the file's buckets and owned keys and clears `needsFullRead`.
    * - With `keepIfFewerTokens` (a switch to another copy of the same rollout), a result billing
    *   fewer tokens than the stored baseline is rejected, and the kept copy becomes `preferPath`.
-   * - `released`: the file (or the tombstone it revived) gave up keys, so copies elsewhere may count.
+   * - `released`: the file (or the tombstone or retired keys it revived) gave up keys, so copies
+   *   elsewhere may count.
    */
   replaceFile(
     fileId: string,
@@ -246,8 +272,10 @@ export class Ledger {
       return { applied: false, released: false, malformed };
     }
     const tombstone = this.state.tombstones[fileId];
+    const retired = this.state.retired[fileId];
     delete this.state.tombstones[fileId];
-    const previousKeys = entry?.ownedKeys ?? tombstone?.ownedKeys ?? '';
+    delete this.state.retired[fileId];
+    const previousKeys = entry?.ownedKeys ?? tombstone?.ownedKeys ?? retired ?? '';
     this.release(fileId, previousKeys);
     const ownedNow = new Set(owned);
     const next: FileEntry = {
@@ -310,16 +338,20 @@ export class Ledger {
   }
 
   /**
-   * Drops tombstones older than TOMBSTONE_MS, releasing their keys. Each expired Claude tombstone
-   * marks its directory for a re-derive, owned keys or not (R25). A Claude file id is its path;
-   * a `codex:` id has no directory to re-derive.
+   * Drops tombstones older than TOMBSTONE_MS. The server keeps a deleted file's rows, so its keys
+   * are not released (a surviving copy would count them twice, R46): they are retired, still owned
+   * by its id, and a re-derive is marked to find which of them a live file holds. Only those stay.
    */
   expireTombstones(now: number): void {
     for (const [id, t] of Object.entries(this.state.tombstones)) {
       if (now - t.detectedAt < TOMBSTONE_MS) continue;
-      this.release(id, t.ownedKeys);
-      if (!id.startsWith('codex:')) this.markRederive([dirname(id)]);
       delete this.state.tombstones[id];
+      if (t.ownedKeys === '') continue;
+      this.state.retired[id] = Buffer.concat([
+        Buffer.from(this.state.retired[id] ?? '', 'base64'),
+        Buffer.from(t.ownedKeys, 'base64'),
+      ]).toString('base64');
+      this.markRederive();
     }
   }
 
@@ -473,8 +505,8 @@ export class Ledger {
    * - A record whose time can't be bucketed is skipped and counted as malformed.
    * - Claude records sharing a dedupe key within this read are merged by the max of each channel
    *   (streamed blocks of one message).
-   * - A key owned by another file, live or tombstoned, is skipped entirely. With `selfFree`, keys
-   *   this file owns count as free, since a whole-file read re-derives them.
+   * - A key owned by another file, live, tombstoned or retired, is skipped entirely. With
+   *   `selfFree`, keys this file owns count as free, since a whole-file read re-derives them.
    */
   private tally(
     fileId: string,
@@ -497,7 +529,10 @@ export class Ledger {
       }
       const hash = hashKey(record.dedupeKey);
       const owner = this.owners.get(hash);
-      if (owner !== undefined && !(selfFree && owner === fileId)) continue;
+      if (owner !== undefined && !(selfFree && owner === fileId)) {
+        if (this.state.retired[owner] !== undefined) this.retiredHits.add(hash);
+        continue;
+      }
       const first = merged.get(hash);
       if (first) {
         for (const c of CHANNELS) first.tokens[c] = Math.max(first.tokens[c], record.tokens[c]);

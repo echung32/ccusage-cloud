@@ -188,32 +188,46 @@ describe('Ledger', () => {
     l.expireTombstones(now + TOMBSTONE_MS - 1);
     put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
     expect(sum(l)).toBe(0);
+    // R46: once expired its keys are retired, not released, so the copy stays suppressed...
     l.expireTombstones(now + TOMBSTONE_MS);
+    expect(l.rederivePending()).toBe(true);
     put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
-    expect(sum(l)).toBe(10);
+    expect(sum(l)).toBe(0);
+    // ...and a complete re-derive that finds k in a live file keeps it.
+    l.beginRederive();
+    put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    l.settleRederive(true);
+    expect(l.rederivePending()).toBe(false);
+    put(l, 'B', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(0);
   });
 
-  it('R25: re-derive groups merge when a claim spans them', () => {
+  it('R46: a complete re-derive drops the retired keys no live file holds', () => {
     const l = new Ledger();
-    l.markRederive(['/a']);
-    l.markRederive(['/b', '/c']);
-    l.markRederive(['/d']);
-    l.markRederive(['/a', '/c']);
-    expect(l.rederiveGroups()).toEqual([['/d'], ['/a', '/b', '/c']]);
-    l.settleRederive(new Set(['/b']));
-    expect(l.rederiveGroups()).toEqual([['/a', '/b', '/c']]); // /d done; /b holds its group back
-    l.settleRederive(new Set());
-    expect(l.rederiveGroups()).toEqual([]);
+    put(l, 'A', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    l.dropFile('A', 0);
+    l.expireTombstones(TOMBSTONE_MS);
+    l.beginRederive();
+    put(l, 'B', [rec({ dedupeKey: 'other', tokens: { output: 1 } })]);
+    l.settleRederive(false); // incomplete: nothing is dropped
+    expect(l.rederivePending()).toBe(true);
+    put(l, 'C', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(1);
+    l.beginRederive();
+    put(l, 'B', [rec({ dedupeKey: 'other', tokens: { output: 1 } })]);
+    l.settleRederive(true);
+    put(l, 'D', [rec({ dedupeKey: 'k', tokens: { output: 10 } })]);
+    expect(sum(l)).toBe(11);
   });
 
-  it('R25: an ownerless Claude tombstone marks its directory when it expires', () => {
+  it('R46: an ownerless or Codex tombstone just expires', () => {
     const l = new Ledger();
     l.replaceFile('/p/a.jsonl', { source: 'claude', path: '/p/a.jsonl', records: [], cursor: CURSOR });
     l.replaceFile('codex:u', { source: 'codex', path: '/c/r.jsonl', records: [], cursor: CURSOR });
     l.dropFile('/p/a.jsonl', 0);
     l.dropFile('codex:u', 0);
     l.expireTombstones(TOMBSTONE_MS);
-    expect(l.rederiveGroups()).toEqual([['/p']]);
+    expect(l.rederivePending()).toBe(false);
   });
 
   it('redacts the encoded project path and keeps unknown projects empty', () => {
@@ -377,7 +391,10 @@ describe('Ledger', () => {
     l.markClean([fileKeyOf('C')]);
     l.compactCold(COLD_MS);
     l.markNeedsFullRead('C');
-    l.markRederive(['/p', '/q']);
+    l.markRederive();
+    put(l, 'R', [rec({ dedupeKey: 'kr', tokens: { input: 2 } })]);
+    l.dropFile('R', 0);
+    l.expireTombstones(TOMBSTONE_MS); // R is retired
     expect(l.file('C')!.buckets).toBeNull();
     const path = join(dir, 'nested', 'ledger.json');
     l.save(path);
@@ -390,10 +407,12 @@ describe('Ledger', () => {
     expect(back.file('C')).toEqual(l.file('C'));
     expect(back.seqOf('C')).toBe(l.seqOf('C'));
     expect(back.ownsKey('C', 'kc')).toBe(true);
-    expect(back.rederiveGroups()).toEqual([['/p', '/q']]);
+    expect(back.rederivePending()).toBe(true);
     const again = join(dir, 'again.json');
     back.save(again);
     expect(readFileSync(again, 'utf8')).toBe(readFileSync(path, 'utf8'));
+    put(back, 'S', [rec({ dedupeKey: 'kr', tokens: { input: 7 } })]); // still suppressed by the retired R
+    expect(back.file('S')!.billed).toBe(0);
     expect(back.ownsKey('A', 'k')).toBe(true);
     put(back, 'B', [rec({ dedupeKey: 'kd', tokens: { input: 9 } })]); // still tombstoned
     expect(sum(back, 'input')).toBe(5);
@@ -480,9 +499,11 @@ describe('Ledger', () => {
       ['R17: a base64 cursor head', ledger({ ...good, cursor: [10, 1, 10, 'eyJ0eXBlIjoiYXNzaXN0YW50In0='] })],
       ['a tombstone without its seq', JSON.stringify({ version: 1, redact: false, nextSeq: 1, dirs: [], files: {}, tombstones: { '/p/t.jsonl': [0, ''] } })],
       ['preferPath on a claude entry', ledger({ ...good, preferPath: 0 })],
-      ['R23: a re-derive directory that is not a string', ledger(good, { rederive: [[1]] })],
-      ['R25: a re-derive group that is not a list', ledger(good, { rederive: ['/p'] })],
-      ['R25: an empty re-derive group', ledger(good, { rederive: [[]] })],
+      ['R47: a re-derive flag that is not 1', ledger(good, { rederive: [['/p']] })],
+      ['R46: retired keys that are not whole hashes', ledger(good, { retired: { '/p/r.jsonl': 'AAAA' } })],
+      ['R46: empty retired keys', ledger(good, { retired: { '/p/r.jsonl': '' } })],
+      ['R46: a retired id that is also a live file', ledger(good, { retired: { '/p/a.jsonl': 'AAAAAAAAAAA=' } })],
+      ['R46: retired keys under an unknown redaction mode', JSON.stringify({ version: 1, redact: null, nextSeq: 0, dirs: [], files: {}, tombstones: {}, retired: { '/p/r.jsonl': 'AAAAAAAAAAA=' } })],
     ];
     it.each([
       ['a live claude entry', ledger(good)],
