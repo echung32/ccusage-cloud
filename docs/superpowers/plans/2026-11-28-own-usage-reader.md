@@ -352,6 +352,7 @@ export async function syncUsage(cfg: Config, opts?: SyncOpts): Promise<{ uploade
 >     3. Insert the `(rev, seg)` segment row.
 >     4. Upsert `usage_files` with `rev`, `hash` and `segs`.
 > - A duplicate or delayed segment at the same rev is a no-op re-upsert. It **never deletes rows of the same rev**.
+> - **R33.** An entry whose rev equals the stored rev but whose `segs` differs from the stored `segs` is also rejected as a collision.
 > - **R32.** An entry whose `rev` equals the stored rev but whose `hash` differs from the stored hash is **rejected** as a collision, with nothing touched. The CLI re-sends it at a higher rev on the next sync.
 > - Use a fixed number of `json_each`-based statements per request in one `db.batch`.
 > - Response: `{ files: [{ fileKey, seg, accepted }] }`.
