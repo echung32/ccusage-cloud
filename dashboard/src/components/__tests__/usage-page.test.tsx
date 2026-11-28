@@ -1,42 +1,278 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { UsageResponse } from "@/lib/types";
 import { UsagePage } from "../usage/UsagePage";
 
-afterEach(() => vi.restoreAllMocks());
+const ME = {
+  id: "u1",
+  email: null,
+  devices: [
+    { id: "d1", label: "laptop", createdAt: 0, lastSeenAt: null, revokedAt: null },
+    { id: "d2", label: "desktop", createdAt: 0, lastSeenAt: null, revokedAt: null },
+  ],
+};
 
-const ME = JSON.stringify({ id: "u1", email: null, devices: [] });
+function usage(overrides: Partial<UsageResponse> = {}): UsageResponse {
+  return {
+    resolution: "day",
+    totals: {
+      sessions: 876,
+      processed: 9_760_000_000,
+      input: 76_500_000,
+      cacheRead: 9_490_000_000,
+      cacheWrite: 152_000_000,
+      output: 42_100_000,
+      costUsd: 5369.33,
+      cacheSavingsUsd: 45164.7,
+      premiumUsd: 479.55,
+      unpricedTokenShare: 0,
+      costByType: { input: 537.02, cacheRead: 2769.11, cacheWrite: 1049.42, output: 1013.78, other: 0 },
+      costBySpeed: { standard: 4410.22, fast: 959.11, ultrafast: 0 },
+    },
+    providers: [
+      { source: "claude", sessions: 165, tokens: 7_820_000_000, costUsd: 3281.69 },
+      { source: "codex", sessions: 669, tokens: 1_910_000_000, costUsd: 2082.32 },
+      { source: "pi", sessions: 6, tokens: 27_400_000, costUsd: 5.32 },
+      { source: "opencode", sessions: 36, tokens: 1_940_000, costUsd: 0 },
+    ],
+    series: [
+      { period: "2026-11-26", source: "claude", tokens: 4_000_000_000, costUsd: 1500 },
+      { period: "2026-11-27", source: "claude", tokens: 3_820_000_000, costUsd: 1781.69 },
+      { period: "2026-11-27", source: "codex", tokens: 1_910_000_000, costUsd: 2082.32 },
+      { period: "2026-11-28", source: "pi", tokens: 27_400_000, costUsd: 5.32 },
+      { period: "2026-11-28", source: "opencode", tokens: 1_940_000, costUsd: 0 },
+    ],
+    models: [],
+    projects: [],
+    devices: [],
+    ...overrides,
+  };
+}
 
-// Placeholder until Task 11 builds the page.
-describe("UsagePage (placeholder)", () => {
-  it("renders a Usage heading inside the shell, with Usage active", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(new Response(ME, { status: 200 })),
-    );
+/** Routes `/api/me` and `/api/usage` to their own responses. */
+function api(body: UsageResponse = usage()) {
+  return vi.fn(async (url: string) =>
+    url.startsWith("/api/me")
+      ? new Response(JSON.stringify(ME), { status: 200 })
+      : new Response(JSON.stringify(body), { status: 200 }),
+  );
+}
+
+function usageCalls(f: ReturnType<typeof vi.fn>): URL[] {
+  return f.mock.calls
+    .map(([url]) => String(url))
+    .filter((url) => url.startsWith("/api/usage"))
+    .map((url) => new URL(url, "http://localhost"));
+}
+
+function hero(): HTMLElement {
+  return document.querySelector<HTMLElement>(".usage-hero")!;
+}
+
+beforeEach(() => {
+  window.history.replaceState(null, "", "/");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-28T12:00:00"));
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("UsagePage", () => {
+  it("renders the Usage heading inside the shell, with Usage active", async () => {
+    vi.stubGlobal("fetch", api());
     render(<UsagePage />);
-    expect(
-      screen.getByRole("heading", { level: 1, name: "Usage" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Usage" })).toHaveAttribute(
-      "aria-current",
-      "page",
+    expect(screen.getByRole("heading", { level: 1, name: "Usage" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Usage" })).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("requests all time by default: no from, with tzOffset", async () => {
+    const f = api();
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(usageCalls(f)).toHaveLength(1));
+    const params = usageCalls(f)[0]!.searchParams;
+    expect(params.has("from")).toBe(false);
+    expect(params.get("tzOffset")).toBe(String(-new Date().getTimezoneOffset()));
+    expect(params.get("resolution")).toBe("day");
+  });
+
+  it("clicking 30 days puts range=30d in the URL and refetches with a from bound", async () => {
+    const f = api();
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.click(screen.getByRole("button", { name: "30 days" }));
+    expect(new URL(window.location.href).searchParams.get("range")).toBe("30d");
+    expect(screen.getByRole("button", { name: "30 days" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(usageCalls(f)).toHaveLength(2));
+    expect(usageCalls(f)[1]!.searchParams.has("from")).toBe(true);
+  });
+
+  it("reads the range and mode from the URL", async () => {
+    window.history.replaceState(null, "", "/?range=24h&mode=tokens");
+    const f = api(usage({ resolution: "hour", series: [] }));
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("9.76B"));
+    expect(usageCalls(f)[0]!.searchParams.get("resolution")).toBe("hour");
+    expect(screen.getByRole("heading", { name: "Hourly processed tokens" })).toBeInTheDocument();
+  });
+
+  it("pressing t switches the hero to tokens and c back to cost", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.keyboard("t");
+    expect(hero()).toHaveTextContent("9.76B");
+    expect(new URL(window.location.href).searchParams.get("mode")).toBe("tokens");
+    await userEvent.keyboard("c");
+    expect(hero()).toHaveTextContent("$5,369.33");
+  });
+
+  it("ignores the shortcuts while typing in an input", async () => {
+    vi.stubGlobal("fetch", api());
+    render(
+      <>
+        <input aria-label="Scratch" />
+        <UsagePage />
+      </>,
     );
-    await waitFor(() => expect(fetch).toHaveBeenCalled());
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.type(screen.getByLabelText("Scratch"), "t");
+    expect(hero()).toHaveTextContent("$5,369.33");
+  });
+
+  it("Mod+Shift+3 switches to 30 days", async () => {
+    const f = api();
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.keyboard("{Control>}{Shift>}3{/Shift}{/Control}");
+    expect(new URL(window.location.href).searchParams.get("range")).toBe("30d");
+    await waitFor(() => expect(usageCalls(f)).toHaveLength(2));
+  });
+
+  it("lists providers by the active metric with their share sub-lines", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByText("61.1% of cost · 7.82B tokens")).toBeInTheDocument());
+    const rows = screen.getAllByTestId("usage-provider");
+    expect(rows.map((row) => row.querySelector(".usage-provider-name")!.textContent)).toEqual([
+      "Claude Code",
+      "Codex",
+      "pi",
+      "opencode",
+    ]);
+    expect(within(rows[0]!).getByText("165 sessions")).toBeInTheDocument();
+    expect(within(rows[0]!).getByText("$3,281.69")).toBeInTheDocument();
+    await userEvent.keyboard("t");
+    expect(within(rows[1]!).getByText("19.6% of tokens · $2,082.32")).toBeInTheDocument();
+  });
+
+  it("shows sessions and the API estimate note under the hero", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    await waitFor(() =>
+      expect(document.querySelector(".usage-hero-meta")).toHaveTextContent("876 sessions · API estimate"),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "About this estimate" }));
+    expect(screen.getByText("Estimated at API list prices.")).toBeInTheDocument();
+    expect(screen.queryByText(/unpriced models/)).not.toBeInTheDocument();
+  });
+
+  it("adds the unpriced note when some tokens are unpriced", async () => {
+    const body = usage();
+    body.totals.unpricedTokenShare = 0.123;
+    vi.stubGlobal("fetch", api(body));
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.click(screen.getByRole("button", { name: "About this estimate" }));
+    expect(screen.getByText("12.3% of tokens are from unpriced models.")).toBeInTheDocument();
+  });
+
+  it("draws one chart area per provider", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Daily cost" })).toBeInTheDocument());
+    expect(document.querySelectorAll("path[data-area]")).toHaveLength(4);
+  });
+
+  it("titles a 400-day all-time chart 'Weekly cost'", async () => {
+    const body = usage({
+      series: [
+        { period: "2025-10-25", source: "claude", tokens: 10, costUsd: 1 },
+        { period: "2026-11-28", source: "claude", tokens: 10, costUsd: 1 },
+      ],
+    });
+    vi.stubGlobal("fetch", api(body));
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Weekly cost" })).toBeInTheDocument());
+  });
+
+  it("filters by device from the checkbox menu", async () => {
+    const f = api();
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.click(screen.getByRole("button", { name: /All devices/ }));
+    expect(screen.getByRole("menuitemcheckbox", { name: "All devices" })).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "desktop" }));
+    expect(new URL(window.location.href).searchParams.getAll("device")).toEqual(["d1"]);
+    await waitFor(() => expect(usageCalls(f)).toHaveLength(2));
+    expect(usageCalls(f)[1]!.searchParams.getAll("device")).toEqual(["d1"]);
+    expect(screen.getByRole("button", { name: /laptop/ })).toBeInTheDocument();
+  });
+
+  it("filters by provider from the providers present in the data", async () => {
+    const f = api();
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.click(screen.getByRole("button", { name: /All providers/ }));
+    const items = screen.getAllByRole("menuitemcheckbox").map((item) => item.textContent);
+    expect(items).toEqual(["All providers", "Claude Code", "Codex", "opencode", "pi"]);
+    await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Claude Code" }));
+    expect(screen.getByRole("menuitemcheckbox", { name: "Claude Code" })).toHaveAttribute("aria-checked", "false");
+    await waitFor(() => expect(usageCalls(f)).toHaveLength(2));
+    expect(usageCalls(f)[1]!.searchParams.getAll("source")).toEqual(["codex", "opencode", "pi"]);
+  });
+
+  it("refetches when Refresh is clicked", async () => {
+    const f = api();
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(usageCalls(f)).toHaveLength(2));
+  });
+
+  it("shows a retryable error when the usage request fails", async () => {
+    let failures = 1;
+    const f = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/me")) return new Response(JSON.stringify(ME), { status: 200 });
+      if (failures-- > 0) return new Response("{}", { status: 500 });
+      return new Response(JSON.stringify(usage()), { status: 200 });
+    });
+    vi.stubGlobal("fetch", f);
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Something went wrong"));
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("sends an unauthenticated viewer to the gateway", async () => {
     const loc = { href: "https://ccusage.ethanchung.dev/" };
     vi.stubGlobal("location", loc as unknown as Location);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(new Response("{}", { status: 401 })),
-    );
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
     render(<UsagePage />);
-    await waitFor(() =>
-      expect(loc.href).toContain("https://auth.ethanchung.dev/authorize"),
-    );
+    await waitFor(() => expect(loc.href).toContain("https://auth.ethanchung.dev/authorize"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -44,35 +280,26 @@ describe("UsagePage (placeholder)", () => {
     const start = "https://ccusage.ethanchung.dev/?returned=1";
     const loc = { href: start };
     vi.stubGlobal("location", loc as unknown as Location);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(new Response("{}", { status: 401 })),
-    );
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
     render(<UsagePage />);
-    await waitFor(() =>
-      expect(
-        screen.getByRole("heading", { name: "Not authorized" }),
-      ).toBeInTheDocument(),
-    );
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Not authorized" })).toBeInTheDocument());
     expect(loc.href).toBe(start);
   });
 
-  it("shows a retryable error for other failures", async () => {
-    const f = vi
-      .fn()
-      .mockResolvedValueOnce(new Response("{}", { status: 500 }))
-      .mockResolvedValue(new Response(ME, { status: 200 }));
+  it("shows a retryable error when the account check fails", async () => {
+    let meFailures = 1;
+    const f = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/me") && meFailures-- > 0) return new Response("{}", { status: 500 });
+      if (url.startsWith("/api/me")) return new Response(JSON.stringify(ME), { status: 200 });
+      return new Response(JSON.stringify(usage()), { status: 200 });
+    });
     vi.stubGlobal("fetch", f);
     render(<UsagePage />);
     await waitFor(() =>
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "Something went wrong",
-      ),
+      expect(screen.getByRole("alert")).toHaveTextContent("We couldn't check your account"),
     );
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-    await waitFor(() =>
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
-    );
-    expect(f).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { getMe } from "@/lib/api";
+import type { Me } from "@/lib/types";
 import { ErrorState } from "./ui";
 
 export type AuthStatus = "checking" | "ok" | "denied" | "error";
@@ -13,16 +14,20 @@ function returnedFromGateway(): boolean {
  * Checks the session with `/api/me`. A first 401 redirects to the gateway (lib/api) and stays
  * `checking` while the page navigates away. A 401 after the gateway sent the viewer back is
  * `denied`, because lib/api skips the redirect to avoid a loop. Any other failure is `error`.
+ * `me` is the `/api/me` body once the status is `ok`.
  */
-export function useAuth(): { status: AuthStatus; retry: () => void } {
+export function useAuth(): { status: AuthStatus; me: Me | null; retry: () => void } {
   const [status, setStatus] = useState<AuthStatus>("checking");
+  const [me, setMe] = useState<Me | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
     setStatus("checking");
     getMe()
-      .then(() => {
-        if (current) setStatus("ok");
+      .then((body) => {
+        if (!current) return;
+        setMe(body);
+        setStatus("ok");
       })
       .catch((error: Error) => {
         if (!current) return;
@@ -33,7 +38,7 @@ export function useAuth(): { status: AuthStatus; retry: () => void } {
       current = false;
     };
   }, [attempt]);
-  return { status, retry: () => setAttempt((n) => n + 1) };
+  return { status, me, retry: () => setAttempt((n) => n + 1) };
 }
 
 export function NotAuthorized() {
@@ -48,9 +53,16 @@ export function NotAuthorized() {
   );
 }
 
-/** Renders `children` unless the session check is denied or failed. */
-export function AuthGuard({ children }: { children: ReactNode }) {
-  const { status, retry } = useAuth();
+/**
+ * Renders `children` unless the session check is denied or failed. Children render while the
+ * check is still running; a function child receives the `/api/me` body (null until it arrives).
+ */
+export function AuthGuard({
+  children,
+}: {
+  children: ReactNode | ((me: Me | null) => ReactNode);
+}) {
+  const { status, me, retry } = useAuth();
   if (status === "denied")
     return (
       <div className="alert" role="alert">
@@ -64,5 +76,5 @@ export function AuthGuard({ children }: { children: ReactNode }) {
         retry={retry}
       />
     );
-  return <>{children}</>;
+  return <>{typeof children === "function" ? children(me) : children}</>;
 }

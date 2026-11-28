@@ -1,4 +1,11 @@
-import type { Me, SessionsPage, Filters, EnrollCode } from "./types";
+import type {
+  Me,
+  SessionsPage,
+  Filters,
+  EnrollCode,
+  UsageQuery,
+  UsageResponse,
+} from "./types";
 
 const GATEWAY =
   import.meta.env.PUBLIC_AUTH_GATEWAY ?? "https://auth.ethanchung.dev";
@@ -97,6 +104,20 @@ export async function getSessions(
   if (cursor) extra.cursor = cursor;
   return json<SessionsPage>(
     await fetch(`/api/sessions${qs(filters, extra)}`, { ...base }),
+  );
+}
+
+/** `GET /api/usage`; devices and sources repeat as `device` / `source`. */
+export async function getUsage(q: UsageQuery): Promise<UsageResponse> {
+  const params = new URLSearchParams();
+  if (q.from) params.set("from", q.from);
+  if (q.to) params.set("to", q.to);
+  params.set("resolution", q.resolution);
+  params.set("tzOffset", String(q.tzOffset));
+  for (const device of q.devices) params.append("device", device);
+  for (const source of q.sources) params.append("source", source);
+  return json<UsageResponse>(
+    await fetch(`/api/usage?${params.toString()}`, { ...base }),
   );
 }
 
