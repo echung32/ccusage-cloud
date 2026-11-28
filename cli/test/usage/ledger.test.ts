@@ -37,7 +37,7 @@ function rec(over: Omit<Partial<UsageRecord>, 'tokens'> & { at?: string; tokens?
   };
 }
 
-function put(l: Ledger, fileId: string, records: UsageRecord[], source: Source = 'claude', path = `/p/${fileId}.jsonl`) {
+function put(l: Ledger, fileId: string, records: UsageRecord[], source: Source = 'claude', path = join('/p', `${fileId}.jsonl`)) {
   return l.replaceFile(fileId, { source, path, records, cursor: CURSOR });
 }
 
@@ -363,17 +363,17 @@ describe('Ledger', () => {
     put(l, 'A', [rec({ dedupeKey: 'k', tokens: { input: 5 } })]);
     l.replaceFile('codex:u', {
       source: 'codex',
-      path: '/c/r.jsonl',
+      path: join('/c', 'r.jsonl'),
       records: [rec({ source: 'codex', tokens: { output: 2 } })],
       cursor: CURSOR,
       codexState: { ...initialCodexState(), sessionId: 'u' },
     });
     l.markClean([fileKeyOf('codex:u')]);
-    expect(l.replaceFile('codex:u', { source: 'codex', path: '/c/r.jsonl.zst', records: [], cursor: CURSOR }, true).applied).toBe(false);
-    expect(l.file('codex:u')!.preferPath).toBe('/c/r.jsonl');
+    expect(l.replaceFile('codex:u', { source: 'codex', path: join('/c', 'r.jsonl.zst'), records: [], cursor: CURSOR }, true).applied).toBe(false);
+    expect(l.file('codex:u')!.preferPath).toBe(join('/c', 'r.jsonl'));
     put(l, 'D', [rec({ dedupeKey: 'kd', tokens: { input: 1 } })]);
     l.dropFile('D', 123);
-    l.replaceFile('C', { source: 'claude', path: '/p/C.jsonl', records: [rec({ dedupeKey: 'kc', tokens: { output: 3 } })], cursor: { ...CURSOR, mtimeMs: 0 } });
+    l.replaceFile('C', { source: 'claude', path: join('/p', 'C.jsonl'), records: [rec({ dedupeKey: 'kc', tokens: { output: 3 } })], cursor: { ...CURSOR, mtimeMs: 0 } });
     l.markClean([fileKeyOf('C')]);
     l.compactCold(COLD_MS);
     l.markNeedsFullRead('C');

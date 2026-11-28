@@ -107,3 +107,41 @@ describe('CLI sync end to end', () => {
     expect(err.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/401/);
   });
 });
+
+describe('CLI sync on Windows', () => {
+  it.runIf(process.platform === 'win32')('reads logs and keeps its ledger under a drive-letter path with a space', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'ccc win e2e-'));
+    try {
+      expect(home).toMatch(/^[A-Za-z]:\\/);
+      expect(home).toContain(' ');
+      const cfgDir = join(home, 'xdg', 'ccusage-cloud');
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(join(cfgDir, 'config.json'), JSON.stringify({ serverUrl: 'https://x.dev', token: 'cccloud_win' }));
+      vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+      for (const [k, v] of Object.entries(logEnv(home))) vi.stubEnv(k, v);
+      writeClaudeFile(home, 'win', { hours: 2, cwd: 'C:\\Users\\Jane Doe\\app', eol: '\r\n' });
+      writeCodexFile(home, { turns: 2, cwd: 'C:\\Users\\Jane Doe\\app', eol: '\r\n' });
+      const rec = recordingFetch();
+      vi.stubGlobal('fetch', rec.fetchFn);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      expect(await run(['sync'])).toBe(0);
+
+      const files = rec.bodies[0]!.files;
+      expect(files.map((f) => f.source).sort()).toEqual(['claude', 'codex']);
+      const buckets = files.flatMap((f) => f.buckets);
+      expect(buckets).toHaveLength(3);
+      for (const b of buckets) expect(b.projectPath).toBe('C--Users-Jane-Doe-app');
+      expect(existsSync(join(cfgDir, 'ledger.json'))).toBe(true);
+
+      // The ledger under the spaced path is read back: nothing changed, so nothing is re-sent.
+      expect(await run(['sync'])).toBe(0);
+      expect(rec.bodies).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
