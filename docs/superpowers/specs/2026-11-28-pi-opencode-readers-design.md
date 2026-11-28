@@ -92,10 +92,9 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
 - **Roots:** `$PI_CODING_AGENT_DIR/sessions` if set (Pi's own override), else
   `~/.pi/agent/sessions`, on every OS (`os.homedir()`). Listed with `listLogFiles(['.jsonl'])`,
   skipping any path with a `subagent-artifacts` directory segment.
-- **File id:** the path, like Claude. Read with `readLines` (append-capable); the parser is
-  line-at-a-time and stateless except for the header's `cwd`, which every reply needs. On an
-  append the cwd comes from the entry's stored parser state (a small `piState: {cwd, sessionId}`
-  persisted like `codexState`), or a full read when it's missing.
+- **File id:** the path, like Claude. Read with `readLines` with `appendable: false`: a changed
+  Pi file is always read whole (they are small), so the header's `cwd` is always seen and no
+  parser state is persisted. *Planning call.*
 - **Records:** one per assistant `message` line with a `usage` object. Timestamp: the line's ISO
   `timestamp`, else `message.timestamp` (ms). Tokens: `input → input`, `cacheRead → cacheRead`,
   `cacheWrite → cacheWrite5m`, `output → output`, `reasoning → reasoning` (informational).
@@ -140,8 +139,11 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
   revert) and a few hundred tokens per session that no row carries (likely title generation).
   *Call:* count rows only, as ccusage did; usage of removed messages is not recovered.
 - **Forks:** rows a fork copied from its source are skipped using `fork_boundary`, with
-  ccusage's semantics (`rust/adapters/opencode/src/loader*.rs`: `through`/`before` + message id →
-  a seq cutoff). Child (subagent) sessions are real usage and are counted.
+  ccusage's semantics (`rust/adapters/opencode/src/loader/forks.rs`): copies get new message ids
+  and keep their seq; `fork_boundary` is JSON `{type, messageID}`; look up that message's seq in
+  the parent (`fork_session_id`); `through` → cutoff = that seq, `before` → cutoff = the parent's
+  max seq below it; fork rows with `seq <= cutoff` are skipped. An unresolvable boundary (parent
+  or message gone) means no cutoff. Child (subagent) sessions are real usage and are counted.
 - **Session id / legacy:** the `ses_…` id; `legacyIdsFor('opencode', …)` returns `[sessionId]`.
 - **Gone sessions:** a session absent from a database that was read successfully is treated like
   a gone file (`dropFile`, tombstoned); if the database itself can't be read, nothing is dropped.
