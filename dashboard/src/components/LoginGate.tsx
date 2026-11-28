@@ -27,9 +27,7 @@ export function LoginGate() {
       <section className="login-story">
         <a className="brand" href="/">
           <span className="brand-mark">cc</span>
-          <span>
-            ccusage<span className="brand-sub">personal workspace</span>
-          </span>
+          ccusage
         </a>
         <h1>
           Your AI usage.
