@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { redactPath } from '../../src/redact.js';
 import { fileKeyOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
 import { scanAll, type ScanOptions } from '../../src/usage/scan.js';
 import type { UsageBucket } from '../../src/usage/types.js';
 
+const canChmod = process.platform !== 'win32' && process.getuid?.() !== 0;
 const zstdCompress = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer }).zstdCompressSync;
 
 let home: string;
@@ -301,6 +303,91 @@ describe('scanAll', () => {
     expect(logs.some((m) => m.includes('out-of-range'))).toBe(true);
   });
 
+  it('R18 repro 1: a deleted owner restored empty uploads an empty replacement', () => {
+    const a = join(claudeDir(), 'a.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    unlinkSync(a);
+    sync(l);
+    expect(l.file(a)).toBeUndefined();
+    writeFileSync(a, '');
+    expect(sync(l)).toEqual({ input: 0, output: 0, requests: 0 });
+    expect(server.get(fileKeyOf(a))).toEqual([]);
+  });
+
+  it('R18 repro 2: a restored owner that dropped its key lets the sibling copy count', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    unlinkSync(a);
+    sync(l);
+    writeFileSync(a, `${claudeLine('y', 2)}\n`);
+    expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
+  });
+
+  it.skipIf(!canChmod)('R20 repro 1: seq is assigned at discovery, even for a file that can’t be read yet', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    chmodSync(a, 0o000);
+    const l = new Ledger();
+    try {
+      expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+      expect(l.seqOf(a)).toBeLessThan(l.seqOf(b));
+      expect(l.ownsKey(b, 'msg-k:req-k')).toBe(true);
+    } finally {
+      chmodSync(a, 0o644);
+    }
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+    expect(sumOf(server.get(fileKeyOf(a))!).output).toBe(10);
+    expect(server.get(fileKeyOf(b))).toEqual([]);
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 }); // stable on the next scan
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+  });
+
+  it('R20 repro 2: a key released mid-pass goes to the earliest-seen sibling', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    const c = join(dir, 'c.jsonl');
+    writeFileSync(a, `${claudeLine('x', 1)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    writeFileSync(c, `${claudeLine('z', 1)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 3, output: 12, requests: 3 });
+    appendFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(b, `${claudeLine('w', 2)}\n`); // rewritten without k
+    appendFileSync(c, `${claudeLine('k', 10)}\n`);
+    expect(sync(l)).toEqual({ input: 4, output: 14, requests: 4 });
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+    expect(sumOf(server.get(fileKeyOf(a))!).output).toBe(11);
+    expect(sumOf(server.get(fileKeyOf(c))!).output).toBe(1);
+    sync(l);
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+  });
+
+  it('R21 repro: toggling redaction on, off and on hashes a pending project exactly once', () => {
+    const a = join(claudeDir(), 'a.jsonl');
+    writeFileSync(a, `${claudeLine('a', 10)}\n`);
+    const l = new Ledger();
+    scanAll(l, opts); // never uploaded
+    unlinkSync(a); // and can't be re-read
+    scanAll(l, { ...opts, redact: true });
+    scanAll(l, { ...opts, redact: false });
+    scanAll(l, { ...opts, redact: true });
+    expect(l.dirtyFiles().flatMap((f) => f.buckets.map((b) => b.projectPath))).toEqual([redactPath('-Users-x-repo')]);
+    upload(l);
+    scanAll(l, { ...opts, redact: true });
+    expect(l.file(a)).toBeUndefined();
+  });
+
   it('a rewritten Claude file is reset and re-read', () => {
     const f = join(claudeDir(), 'sess-1.jsonl');
     writeFileSync(f, `${claudeLine('a', 5)}\n${claudeLine('b', 5)}\n`);
@@ -420,6 +507,29 @@ describe('scanAll', () => {
     sync(l);
     expect(sync(l, { ...opts, redact: true })).toEqual({ input: 200, output: 20, requests: 2 });
     expect(l.file(`codex:${UUID}`)!.path).toBe(plain);
+  });
+
+  it.skipIf(!zstdCompress)('R19 repro: a compacted rollout is redacted from the complete copy it kept', () => {
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
+    writeFileSync(plain, codexLines(2));
+    setMtime(plain, 1_000_000);
+    const l = new Ledger();
+    sync(l);
+    writeFileSync(zst, zstdCompress!(Buffer.from(codexLines(1))));
+    setMtime(zst, 2_000_000);
+    sync(l); // rejected: the plain copy is kept
+    sync(l);
+    const id = `codex:${UUID}`;
+    expect(l.file(id)!.buckets).toBeNull(); // compacted
+    expect(l.file(id)!.preferPath).toBe(plain);
+    expect(sync(l, { ...opts, redact: true })).toEqual({ input: 200, output: 20, requests: 2 });
+    expect(server.get(fileKeyOf(id))![0]!.projectPath).toBe(redactPath('-w-repo'));
+    scanAll(l, { ...opts, redact: true });
+    expect(upload(l)).toBe(0);
+    // Once the kept copy is gone, normal selection resumes (and still rejects the shorter one).
+    unlinkSync(plain);
+    expect(sync(l, { ...opts, redact: true })).toEqual({ input: 200, output: 20, requests: 2 });
   });
 
   it.skipIf(!zstdCompress)('C4: a newer zst → plain copy with fewer tokens does not replace the rollout', () => {

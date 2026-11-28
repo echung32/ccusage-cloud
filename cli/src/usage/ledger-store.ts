@@ -13,6 +13,8 @@ const LEDGER_VERSION = 1;
 const SOURCES: readonly unknown[] = ['claude', 'codex'];
 const SPEEDS: readonly unknown[] = ['standard', 'fast', 'ultrafast'];
 const HEX16 = /^[0-9a-f]{16}$/;
+/** A cursor head is a 16-hex hash, or '' for a `.zst` or a file not yet read. */
+const HEAD = /^(?:[0-9a-f]{16})?$/;
 
 export type BucketFields = Pick<UsageBucket, 'source' | 'hour' | 'sessionId' | 'model' | 'speed' | 'projectPath'>;
 
@@ -38,14 +40,18 @@ export interface FileEntry {
   ownedKeys: string;
   /** Parser state for resuming an append; absent for `.zst` files and compacted entries. */
   codexState?: CodexState;
-  /** Set by a rebuild; cleared only by a successful whole-file read. */
+  /** Set by a rebuild or at discovery; cleared only by a successful whole-file read. */
   needsFullRead: boolean;
+  /** The copy of a Codex rollout kept after a rejected switch; read while it exists. */
+  preferPath?: string;
 }
 
-/** A deleted file's owned keys, kept for a while after the deletion was noticed. */
+/** What a deleted file leaves behind for a while, so it can be revived if it comes back. */
 export interface Tombstone {
   detectedAt: number;
   ownedKeys: string;
+  ackedHash: string;
+  seq: number;
 }
 
 export interface LedgerState {
@@ -96,7 +102,8 @@ function isOwnedKeys(value: unknown): value is string {
  * On disk:
  * - `path` is 0 when it equals the file id, otherwise [index into `dirs`, basename].
  * - A live entry is an object; a compacted one is the tuple
- *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead].
+ *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead, preferPath|null].
+ * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq].
  * - Bucket counts are CHANNELS order, then requests.
  */
 type DiskPath = 0 | [number, string];
@@ -110,15 +117,16 @@ interface DiskLive {
   ownedKeys?: string;
   codexState?: CodexState;
   needsFullRead?: 1;
+  preferPath?: DiskPath;
 }
-type DiskCompact = [Source, DiskPath, number, number, number, number, string, string, number, string, 0 | 1];
+type DiskCompact = [Source, DiskPath, number, number, number, number, string, string, number, string, 0 | 1, DiskPath | null];
 interface DiskLedger {
   version: typeof LEDGER_VERSION;
   redact: boolean | null;
   nextSeq: number;
   dirs: string[];
   files: Record<string, DiskLive | DiskCompact>;
-  tombstones: Record<string, [number, string]>;
+  tombstones: Record<string, [number, string, string, number]>;
 }
 
 function toDisk(state: LedgerState): DiskLedger {
@@ -139,7 +147,8 @@ function toDisk(state: LedgerState): DiskLedger {
     const path = diskPath(id, f.path);
     const { size, mtimeMs, offset, head } = f.cursor;
     if (f.buckets === null) {
-      files[id] = [f.source, path, f.seq, size, mtimeMs, offset, head, f.ackedHash, f.billed, f.ownedKeys, f.needsFullRead ? 1 : 0];
+      const prefer = f.preferPath === undefined ? null : diskPath(id, f.preferPath);
+      files[id] = [f.source, path, f.seq, size, mtimeMs, offset, head, f.ackedHash, f.billed, f.ownedKeys, f.needsFullRead ? 1 : 0, prefer];
       continue;
     }
     const live: DiskLive = {
@@ -155,15 +164,16 @@ function toDisk(state: LedgerState): DiskLedger {
     if (f.ownedKeys) live.ownedKeys = f.ownedKeys;
     if (f.codexState) live.codexState = f.codexState;
     if (f.needsFullRead) live.needsFullRead = 1;
+    if (f.preferPath !== undefined) live.preferPath = diskPath(id, f.preferPath);
     files[id] = live;
   }
-  const tombstones: Record<string, [number, string]> = {};
-  for (const [id, t] of Object.entries(state.tombstones)) tombstones[id] = [t.detectedAt, t.ownedKeys];
+  const tombstones: Record<string, [number, string, string, number]> = {};
+  for (const [id, t] of Object.entries(state.tombstones)) tombstones[id] = [t.detectedAt, t.ownedKeys, t.ackedHash, t.seq];
   return { version: LEDGER_VERSION, redact: state.redact, nextSeq: state.nextSeq, dirs, files, tombstones };
 }
 
 function cursorFrom(size: unknown, mtimeMs: unknown, offset: unknown, head: unknown): FileCursor {
-  if (!isCount(size) || !Number.isFinite(mtimeMs) || !isCount(offset) || typeof head !== 'string') invalid();
+  if (!isCount(size) || !Number.isFinite(mtimeMs) || !isCount(offset) || typeof head !== 'string' || !HEAD.test(head)) invalid();
   if (offset > size) invalid();
   return { size, mtimeMs: mtimeMs as number, offset, head };
 }
@@ -192,8 +202,8 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
   };
   let entry: FileEntry;
   if (Array.isArray(f)) {
-    if (f.length !== 11) invalid();
-    const [source, path, seq, size, mtimeMs, offset, head, acked, billed, ownedKeys, full] = f as unknown[];
+    if (f.length !== 12) invalid();
+    const [source, path, seq, size, mtimeMs, offset, head, acked, billed, ownedKeys, full, prefer] = f as unknown[];
     if (!SOURCES.includes(source) || !isCount(seq) || !isCount(billed) || (full !== 0 && full !== 1)) invalid();
     if (typeof acked !== 'string' || !HEX16.test(acked) || !isOwnedKeys(ownedKeys)) invalid();
     entry = {
@@ -207,6 +217,7 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
       ownedKeys,
       needsFullRead: full === 1,
     };
+    if (prefer !== null) entry.preferPath = pathFrom(prefer);
   } else {
     if (!isObject(f) || !SOURCES.includes(f['source']) || !isCount(f['seq'])) invalid();
     const source = f['source'] as Source;
@@ -230,12 +241,14 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
       ownedKeys,
       needsFullRead: full === 1,
     };
+    if (f['preferPath'] !== undefined) entry.preferPath = pathFrom(f['preferPath']);
     if (f['codexState'] !== undefined) {
       if (source !== 'codex' || !isCodexState(f['codexState'])) invalid();
       entry.codexState = f['codexState'];
     }
   }
   if (entry.ownedKeys && entry.source !== 'claude') invalid();
+  if (entry.preferPath !== undefined && entry.source !== 'codex') invalid();
   return entry;
 }
 
@@ -245,8 +258,8 @@ function fromDisk(value: unknown): LedgerState {
   if (redact !== null && typeof redact !== 'boolean') invalid();
   if (!isCount(nextSeq) || !Array.isArray(dirs) || !dirs.every((d) => typeof d === 'string')) invalid();
   if (!isObject(files) || Array.isArray(files) || !isObject(tombstones) || Array.isArray(tombstones)) invalid();
-  // Buckets are only ever built under a known mode.
-  if (redact === null && Object.keys(files).length > 0) invalid();
+  // Entries and tombstones only ever exist after a scan has set the mode.
+  if (redact === null && (Object.keys(files).length > 0 || Object.keys(tombstones).length > 0)) invalid();
   const state: LedgerState = { redact, nextSeq, files: {}, tombstones: {} };
   for (const [id, f] of Object.entries(files)) {
     const entry = fileFromDisk(id, f, dirs as string[]);
@@ -254,10 +267,11 @@ function fromDisk(value: unknown): LedgerState {
     state.files[id] = entry;
   }
   for (const [id, t] of Object.entries(tombstones)) {
-    if (state.files[id] || !Array.isArray(t) || t.length !== 2) invalid();
-    const [detectedAt, ownedKeys] = t as unknown[];
+    if (state.files[id] || !Array.isArray(t) || t.length !== 4) invalid();
+    const [detectedAt, ownedKeys, acked, seq] = t as unknown[];
     if (!Number.isFinite(detectedAt) || !isOwnedKeys(ownedKeys)) invalid();
-    state.tombstones[id] = { detectedAt: detectedAt as number, ownedKeys };
+    if (typeof acked !== 'string' || !HEX16.test(acked) || !isCount(seq) || seq >= nextSeq) invalid();
+    state.tombstones[id] = { detectedAt: detectedAt as number, ownedKeys, ackedHash: acked, seq };
   }
   return state;
 }

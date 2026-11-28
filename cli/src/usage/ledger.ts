@@ -23,12 +23,16 @@ import { ZERO_TOTALS, type Source, type UsageBucket, type UsageRecord } from './
 export { bucketKey, type FileBucket, type FileEntry };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** A deleted owner's Claude keys stay owned this long, so surviving copies stay suppressed. */
+/** A deleted file's state (owned keys, acknowledged hash, seq) is kept this long. */
 export const TOMBSTONE_MS = 45 * DAY_MS;
 /** An acknowledged file unmodified this long is compacted to its cursor and hashes. */
 export const COLD_MS = 7 * DAY_MS;
-/** Bucket hours are 'YYYY-MM-DDTHH', so a timestamp must fall in years 0000–9999. */
-const MAX_BUCKET_MS = Date.UTC(10000, 0, 1);
+/**
+ * The JS Date range, narrowed to four-digit years: bucket hours are 'YYYY-MM-DDTHH', which
+ * toISOString only produces for years 0000–9999. Times before 1970 are fine.
+ */
+const MIN_BUCKET_MS = Date.parse('0000-01-01T00:00:00.000Z');
+const MAX_BUCKET_MS = Date.parse('9999-12-31T23:59:59.999Z');
 
 export interface DirtyFile {
   fileKey: string;
@@ -91,16 +95,6 @@ function addBucket(into: Record<string, FileBucket>, key: string, b: FileBucket)
   target.requests += b.requests;
 }
 
-/** The keys a redacted read would produce: the stored encoded project path, hashed. */
-function redactKeys(buckets: Record<string, FileBucket>): Record<string, FileBucket> {
-  const out: Record<string, FileBucket> = {};
-  for (const [key, b] of Object.entries(buckets)) {
-    const f = parseBucketKey(key);
-    addBucket(out, bucketKey({ ...f, projectPath: f.projectPath && redactPath(f.projectPath) }), b);
-  }
-  return out;
-}
-
 export class Ledger {
   private state: LedgerState = emptyState();
   /** Claude dedupe key hash → owning file id, live or tombstoned. */
@@ -125,19 +119,16 @@ export class Ledger {
   }
 
   /**
-   * Sets the redaction mode for this scan. A change from the stored mode marks every entry for a
-   * whole-file read, keeping entries, tombstones and baselines. Turning redaction on also re-keys
-   * pending buckets at once, so a file that can't be re-read never uploads a plaintext project.
-   * Returns whether the mode changed.
+   * Sets the redaction mode for this scan. Buckets hold raw projects and redaction is applied to
+   * what is uploaded and acknowledged, so a change needs no rebuild of live entries: they turn dirty
+   * on their own. Compacted entries have no buckets to show, so they are flagged for a whole-file
+   * read. Returns whether the mode changed.
    */
   useRedactMode(redact: boolean): boolean {
     const previous = this.state.redact;
     this.state.redact = redact;
     if (previous === null || previous === redact) return false;
-    for (const entry of Object.values(this.state.files)) {
-      entry.needsFullRead = true;
-      if (redact && entry.buckets) entry.buckets = redactKeys(entry.buckets);
-    }
+    for (const entry of Object.values(this.state.files)) if (entry.buckets === null) entry.needsFullRead = true;
     return true;
   }
 
@@ -149,7 +140,6 @@ export class Ledger {
     return Object.keys(this.state.files);
   }
 
-  /** First-sight order; files not yet in the ledger sort last. */
   seqOf(fileId: string): number {
     return this.state.files[fileId]?.seq ?? Number.POSITIVE_INFINITY;
   }
@@ -159,16 +149,57 @@ export class Ledger {
     return this.owners.get(hashKey(dedupeKey)) === fileId;
   }
 
+  /**
+   * Registers a file at discovery, so its seq reflects first sight even if it can't be read yet.
+   * The placeholder has no buckets (never dirty) and needs a whole-file read. A file that comes
+   * back within the tombstone window revives its seq, acknowledged hash and owned keys.
+   */
+  discover(fileId: string, source: Source, path: string): void {
+    if (this.state.files[fileId]) return;
+    const tombstone = this.state.tombstones[fileId];
+    delete this.state.tombstones[fileId];
+    this.state.files[fileId] = {
+      source,
+      path,
+      seq: tombstone?.seq ?? this.state.nextSeq++,
+      cursor: { size: 0, mtimeMs: 0, offset: 0, head: '' },
+      buckets: null,
+      billed: 0,
+      ackedHash: tombstone?.ackedHash ?? EMPTY_HASH,
+      ownedKeys: tombstone?.ownedKeys ?? '',
+      needsFullRead: true,
+    };
+    this.byFileKey.set(fileKeyOf(fileId), fileId);
+  }
+
   markNeedsFullRead(fileId: string): void {
     const entry = this.state.files[fileId];
     if (entry) entry.needsFullRead = true;
   }
 
+  /** Lets go of every key the file owns, ahead of a re-read that re-derives ownership. */
+  releaseOwnership(fileId: string): void {
+    const entry = this.state.files[fileId];
+    if (entry) this.release(fileId, entry.ownedKeys);
+  }
+
+  /** Live files seen later than `fileId` that own keys among these records: first-wins is out of order. */
+  laterOwners(fileId: string, records: UsageRecord[]): string[] {
+    const seq = this.seqOf(fileId);
+    const out = new Set<string>();
+    for (const r of records) {
+      if (r.source !== 'claude' || r.dedupeKey === null) continue;
+      const owner = this.owners.get(hashKey(r.dedupeKey));
+      if (owner !== undefined && owner !== fileId && this.seqOf(owner) > seq) out.add(owner);
+    }
+    return [...out];
+  }
+
   /**
-   * A whole-file read: replaces the file's buckets and owned keys and clears `needsFullRead`. With
-   * `keepIfFewerTokens` (a switch to another copy of the same rollout), a result billing fewer
-   * tokens than the stored baseline is rejected and the entry kept as is.
-   * `released`: the file gave up keys it owned, so copies elsewhere may now count.
+   * A whole-file read: replaces the file's buckets and owned keys and clears `needsFullRead`.
+   * - With `keepIfFewerTokens` (a switch to another copy of the same rollout), a result billing
+   *   fewer tokens than the stored baseline is rejected, and the kept copy becomes `preferPath`.
+   * - `released`: the file (or the tombstone it revived) gave up keys, so copies elsewhere may count.
    */
   replaceFile(
     fileId: string,
@@ -178,34 +209,35 @@ export class Ledger {
     const entry = this.state.files[fileId];
     const { buckets, owned, malformed } = this.tally(fileId, read.records, {}, true);
     const billed = billedOf(buckets);
-    if (keepIfFewerTokens && entry && billed < entry.billed) return { applied: false, released: false, malformed };
-    const ownedNow = new Set(owned);
-    const previous = entry ? hashesOf(entry.ownedKeys) : [];
-    if (entry) this.release(fileId, entry.ownedKeys);
-    const tombstone = this.state.tombstones[fileId];
-    if (tombstone) {
-      this.release(fileId, tombstone.ownedKeys);
-      delete this.state.tombstones[fileId];
+    if (keepIfFewerTokens && entry && entry.path !== read.path && billed < entry.billed) {
+      entry.preferPath = entry.path;
+      return { applied: false, released: false, malformed };
     }
+    const tombstone = this.state.tombstones[fileId];
+    delete this.state.tombstones[fileId];
+    const previousKeys = entry?.ownedKeys ?? tombstone?.ownedKeys ?? '';
+    this.release(fileId, previousKeys);
+    const ownedNow = new Set(owned);
     const next: FileEntry = {
       source: read.source,
       path: read.path,
-      seq: entry?.seq ?? this.state.nextSeq++,
+      seq: entry?.seq ?? tombstone?.seq ?? this.state.nextSeq++,
       cursor: read.cursor,
       buckets,
       billed,
-      ackedHash: entry?.ackedHash ?? EMPTY_HASH,
+      ackedHash: entry?.ackedHash ?? tombstone?.ackedHash ?? EMPTY_HASH,
       ownedKeys: packHashes(owned),
       needsFullRead: false,
     };
     if (read.codexState) next.codexState = read.codexState;
+    if (entry?.preferPath === read.path) next.preferPath = read.path;
     if (!entry) this.byFileKey.set(fileKeyOf(fileId), fileId);
     this.state.files[fileId] = next;
     this.claim(fileId, owned);
-    return { applied: true, released: previous.some((h) => !ownedNow.has(h)), malformed };
+    return { applied: true, released: hashesOf(previousKeys).some((h) => !ownedNow.has(h)), malformed };
   }
 
-  /** New lines appended to a live (not compacted) file already in the ledger. */
+  /** New lines appended to a live (read, not compacted) file. */
   appendFile(fileId: string, read: Omit<ReadInput, 'source' | 'path'>): { malformed: number } {
     const entry = this.state.files[fileId];
     if (!entry?.buckets) throw new Error(`appendFile: ${fileId} has no live entry`);
@@ -226,15 +258,23 @@ export class Ledger {
   }
 
   /**
-   * A file that is gone and acknowledged: the server keeps its rows, so the entry is dropped. Its
-   * owned keys stay owned for TOMBSTONE_MS, so copies in surviving files stay suppressed.
+   * A file that is gone and acknowledged: the server keeps its rows, so the entry is dropped. For
+   * TOMBSTONE_MS its owned keys stay owned (copies elsewhere stay suppressed) and its seq and
+   * acknowledged hash can be revived if it comes back.
    */
   dropFile(fileId: string, now: number): void {
     const entry = this.state.files[fileId];
     if (!entry) return;
     delete this.state.files[fileId];
     this.byFileKey.delete(fileKeyOf(fileId));
-    if (entry.ownedKeys) this.state.tombstones[fileId] = { detectedAt: now, ownedKeys: entry.ownedKeys };
+    if (entry.ownedKeys || entry.ackedHash !== EMPTY_HASH) {
+      this.state.tombstones[fileId] = {
+        detectedAt: now,
+        ownedKeys: entry.ownedKeys,
+        ackedHash: entry.ackedHash,
+        seq: entry.seq,
+      };
+    }
   }
 
   expireTombstones(now: number): void {
@@ -245,10 +285,10 @@ export class Ledger {
     }
   }
 
-  /** Whether the file's current bucket set differs from the one the server acknowledged. */
+  /** Whether the uploaded form of the file's buckets differs from the acknowledged one. */
   isDirty(fileId: string): boolean {
     const entry = this.state.files[fileId];
-    return entry?.buckets != null && hashBuckets(entry.buckets) !== entry.ackedHash;
+    return entry?.buckets != null && hashBuckets(this.view(entry.buckets)) !== entry.ackedHash;
   }
 
   /** Compacts acknowledged files whose contents haven't changed for COLD_MS. Returns how many. */
@@ -270,7 +310,7 @@ export class Ledger {
       .map(([id, e]) => ({
         fileKey: fileKeyOf(id),
         source: e.source,
-        buckets: Object.entries(e.buckets!).map(([key, b]) => {
+        buckets: Object.entries(this.view(e.buckets!)).map(([key, b]) => {
           const fields = parseBucketKey(key);
           return {
             ...fields,
@@ -286,7 +326,7 @@ export class Ledger {
     for (const fileKey of fileKeys) {
       const id = this.byFileKey.get(fileKey);
       const entry = id === undefined ? undefined : this.state.files[id];
-      if (entry?.buckets) entry.ackedHash = hashBuckets(entry.buckets);
+      if (entry?.buckets) entry.ackedHash = hashBuckets(this.view(entry.buckets));
     }
   }
 
@@ -297,6 +337,18 @@ export class Ledger {
       buckets: ids.reduce((n, id) => n + Object.keys(this.state.files[id]!.buckets ?? {}).length, 0),
       dirtyFiles: ids.filter((id) => this.isDirty(id)).length,
     };
+  }
+
+  /** Buckets as uploaded: with redaction on, each non-empty project is hashed. */
+  private view(buckets: Record<string, FileBucket>): Record<string, FileBucket> {
+    if (!this.state.redact) return buckets;
+    const out: Record<string, FileBucket> = {};
+    for (const [key, b] of Object.entries(buckets)) {
+      const f = parseBucketKey(key);
+      // An unknown project stays '' rather than becoming the hash of ''.
+      addBucket(out, bucketKey({ ...f, projectPath: f.projectPath && redactPath(f.projectPath) }), b);
+    }
+    return out;
   }
 
   private claim(fileId: string, hashes: Iterable<string>): void {
@@ -310,7 +362,7 @@ export class Ledger {
   }
 
   /**
-   * Adds records to a copy of `base`.
+   * Adds records to a copy of `base`, keyed by the raw encoded project.
    * - A record whose time can't be bucketed is skipped and counted as malformed.
    * - Claude records sharing a dedupe key within this read are merged by the max of each channel
    *   (streamed blocks of one message).
@@ -328,7 +380,7 @@ export class Ledger {
     const toCredit: UsageRecord[] = [];
     for (const record of records) {
       const ts = record.timestampMs;
-      if (!Number.isFinite(ts) || ts < 0 || ts >= MAX_BUCKET_MS) {
+      if (!Number.isFinite(ts) || ts < MIN_BUCKET_MS || ts > MAX_BUCKET_MS) {
         malformed++;
         continue;
       }
@@ -351,15 +403,13 @@ export class Ledger {
     const buckets: Record<string, FileBucket> = {};
     for (const [k, b] of Object.entries(base)) addBucket(buckets, k, b);
     for (const record of toCredit) {
-      const encoded = encodeProjectPath(record.cwd);
       const key = bucketKey({
         source: record.source,
         hour: hourOf(record.timestampMs),
         sessionId: record.sessionId,
         model: record.model,
         speed: record.speed,
-        // An unknown project stays '' rather than becoming the hash of ''.
-        projectPath: this.state.redact && encoded ? redactPath(encoded) : encoded,
+        projectPath: encodeProjectPath(record.cwd),
       });
       addBucket(buckets, key, record);
     }

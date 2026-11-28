@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -51,7 +52,7 @@ export interface FileCursor {
   size: number;
   mtimeMs: number;
   offset: number;
-  /** First min(64, size) bytes of the file, base64. */
+  /** First 16 hex characters of sha256 over the file's first min(64, size) bytes. */
   head: string;
 }
 
@@ -66,6 +67,10 @@ export type ZstdFn = (b: Buffer) => Buffer;
 /** This Node's `zlib.zstdDecompressSync`, or null before 22.15. */
 export const defaultZstd = (): ZstdFn | null =>
   (zlib as unknown as { zstdDecompressSync?: ZstdFn }).zstdDecompressSync ?? null;
+
+function headHash(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+}
 
 function readRange(fd: number, start: number, length: number): Buffer {
   const buf = Buffer.alloc(length);
@@ -106,7 +111,7 @@ function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn 
           size: st.size,
           mtimeMs: st.mtimeMs,
           offset: st.size,
-          head: compressed.subarray(0, HEAD_BYTES).toString('base64'),
+          head: headHash(compressed.subarray(0, HEAD_BYTES)),
         },
       };
     } finally {
@@ -120,8 +125,9 @@ function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn 
     const head = readRange(fd, 0, Math.min(HEAD_BYTES, st.size));
     let sameHead = false;
     if (prev) {
-      const prevHead = Buffer.from(prev.head, 'base64');
-      sameHead = head.subarray(0, prevHead.length).equals(prevHead);
+      // The previous head covered min(64, previous size) bytes; compare that same prefix.
+      const prevLength = Math.min(HEAD_BYTES, prev.size);
+      sameHead = head.length >= prevLength && headHash(head.subarray(0, prevLength)) === prev.head;
       if (sameHead && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return { kind: 'unchanged' };
     }
     const append = prev !== null && sameHead && st.size >= prev.offset;
@@ -134,7 +140,7 @@ function readNewLinesUnsafe(path: string, prev: FileCursor | null, zstd: ZstdFn 
         size: st.size,
         mtimeMs: st.mtimeMs,
         offset: start + consumed,
-        head: head.toString('base64'),
+        head: headHash(head),
       },
     };
   } finally {

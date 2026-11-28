@@ -9,14 +9,12 @@ import {
   defaultZstd,
   listLogFiles,
   readNewLines,
+  type FileCursor,
   type ReadResult,
   type ZstdFn,
 } from './files.js';
 import type { Ledger } from './ledger.js';
 import type { Source, UsageRecord } from './types.js';
-
-/** Follow-up passes for siblings flagged during a scan; anything still flagged waits for the next scan. */
-const MAX_FOLLOW_UP_PASSES = 3;
 
 export interface ScanOptions {
   env?: NodeJS.ProcessEnv;
@@ -43,6 +41,17 @@ interface Target {
   path: string;
 }
 
+/** A successful read, parsed but not yet applied to the ledger. */
+interface Prepared {
+  target: Target;
+  kind: 'append' | 'full';
+  records: UsageRecord[];
+  cursor: FileCursor;
+  codexState?: CodexState;
+  /** The rollout was last read from another path. */
+  switching: boolean;
+}
+
 function statOrNull(path: string): Stats | null {
   try {
     return statSync(path);
@@ -62,10 +71,11 @@ function isGone(path: string): boolean {
 
 /**
  * One target per rollout id: Codex compresses rollouts in place and moves them to
- * `archived_sessions/`, so the same rollout can show up at several paths. The newest mtime wins,
- * then the larger size. Without zstd support, a plain copy wins over any `.zst`.
+ * `archived_sessions/`, so the same rollout can show up at several paths.
+ * - The copy kept after a rejected switch (`preferPath`) wins while it exists and is readable.
+ * - Otherwise the newest mtime wins, then the larger size. Without zstd, a plain copy beats any `.zst`.
  */
-function codexTargets(paths: string[], zstdReadable: boolean): Target[] {
+function codexTargets(ledger: Ledger, paths: string[], zstdReadable: boolean): Target[] {
   const candidates = new Map<string, string[]>();
   const out: Target[] = [];
   for (const path of paths) {
@@ -80,6 +90,11 @@ function codexTargets(paths: string[], zstdReadable: boolean): Target[] {
     else candidates.set(fileId, [path]);
   }
   for (const [fileId, list] of candidates) {
+    const prefer = ledger.file(fileId)?.preferPath;
+    if (prefer !== undefined && list.includes(prefer) && (zstdReadable || !prefer.endsWith('.zst'))) {
+      out.push({ source: 'codex', fileId, path: prefer });
+      continue;
+    }
     const plain = list.filter((p) => !p.endsWith('.zst'));
     const pool = zstdReadable || plain.length === 0 ? list : plain;
     const ranked = pool
@@ -92,40 +107,40 @@ function codexTargets(paths: string[], zstdReadable: boolean): Target[] {
 
 /** Earliest-seen first, so first-wins ownership is the same on every pass and every rebuild. */
 function bySeq(ledger: Ledger, targets: Target[]): Target[] {
-  return targets
-    .map((target, index) => ({ target, index, seq: ledger.seqOf(target.fileId) }))
-    .sort((a, b) => a.seq - b.seq || a.index - b.index)
-    .map((x) => x.target);
+  return [...targets].sort((a, b) => ledger.seqOf(a.fileId) - ledger.seqOf(b.fileId));
 }
 
-/** When a Claude file gives up keys, copies in its siblings may now count: re-read them whole. */
-function flagSiblings(ledger: Ledger, fileId: string, path: string): void {
-  const dir = dirname(path);
-  for (const id of ledger.fileIds()) {
-    const entry = ledger.file(id)!;
-    if (id !== fileId && entry.source === 'claude' && dirname(entry.path) === dir) ledger.markNeedsFullRead(id);
-  }
+function skip(read: ReadResult & { kind: 'skipped' }, path: string, opts: ScanOptions, result: ScanResult): void {
+  result.filesSkipped++;
+  if (read.reason === 'zstd-unsupported') result.zstdSkipped++;
+  else opts.log?.(`Skipped ${path}: ${read.message ?? 'read failed'}`);
 }
 
-function scanFile(ledger: Ledger, target: Target, zstd: ZstdFn | null, opts: ScanOptions, result: ScanResult): void {
+/** Reads and parses one file without touching the ledger. undefined: unchanged or skipped. */
+function prepare(
+  ledger: Ledger,
+  target: Target,
+  zstd: ZstdFn | null,
+  opts: ScanOptions,
+  result: ScanResult,
+  forceFull: boolean,
+): Prepared | undefined {
   const { source, fileId, path } = target;
   const entry = ledger.file(fileId);
-  // A rollout at a new path (moved, compressed or decompressed) is read whole.
+  // Another copy of a rollout (moved, compressed or decompressed) is read whole and compared.
   const switching = entry !== undefined && entry.path !== path;
-  const prev = entry && !switching && !entry.needsFullRead ? entry.cursor : null;
+  const prev = forceFull || switching || !entry || entry.needsFullRead ? null : entry.cursor;
   const stored = entry?.codexState;
   const resumable = isCodexState(stored) ? stored : null;
   let read: ReadResult = readNewLines(path, prev, zstd);
   // A compacted entry has no buckets to append to, and a Codex append needs usable parser state.
-  if (read.kind === 'append' && (entry?.buckets === null || (source === 'codex' && resumable === null))) {
+  if (read.kind === 'append' && (entry?.buckets == null || (source === 'codex' && resumable === null))) {
     read = readNewLines(path, null, zstd);
   }
-  if (read.kind === 'unchanged') return;
+  if (read.kind === 'unchanged') return undefined;
   if (read.kind === 'skipped') {
-    result.filesSkipped++;
-    if (read.reason === 'zstd-unsupported') result.zstdSkipped++;
-    else opts.log?.(`Skipped ${path}: ${read.message ?? 'read failed'}`);
-    return;
+    skip(read, path, opts, result);
+    return undefined;
   }
 
   let codexState: CodexState | undefined;
@@ -140,63 +155,101 @@ function scanFile(ledger: Ledger, target: Target, zstd: ZstdFn | null, opts: Sca
     // A message streamed across two reads repeats its key; re-read the file so it merges in one read.
     if (read.kind === 'append' && records.some((r) => r.dedupeKey !== null && ledger.ownsKey(fileId, r.dedupeKey))) {
       read = readNewLines(path, null, zstd);
-      // The caller logs and counts the skip.
-      if (read.kind !== 'full') throw new Error(read.kind === 'skipped' ? (read.message ?? read.reason) : read.kind);
+      if (read.kind === 'skipped') {
+        skip(read, path, opts, result);
+        return undefined;
+      }
+      if (read.kind !== 'full') return undefined;
       records = read.lines.flatMap((line) => parseClaudeLine(line));
     }
   }
-
+  result.filesRead++;
   // A `.zst` cursor is compared by size and mtime only; its head is never read.
   const cursor = path.endsWith('.zst') ? { ...read.cursor, head: '' } : read.cursor;
-  result.filesRead++;
-  if (read.kind === 'append') {
-    result.malformedRecords += ledger.appendFile(fileId, { records, cursor, codexState }).malformed;
-    return;
+  return { target, kind: read.kind, records, cursor, codexState, switching };
+}
+
+/** Applies a prepared read. Returns the Claude directories whose ownership must be re-derived. */
+function apply(ledger: Ledger, p: Prepared, result: ScanResult): string[] {
+  const { source, fileId, path } = p.target;
+  const dirs: string[] = [];
+  if (source === 'claude') {
+    // A file seen earlier than a key's current owner should own it: re-derive both directories.
+    const later = ledger.laterOwners(fileId, p.records);
+    if (later.length > 0) dirs.push(dirname(path), ...later.map((id) => dirname(ledger.file(id)!.path)));
+  }
+  if (p.kind === 'append') {
+    result.malformedRecords += ledger.appendFile(fileId, p).malformed;
+    return dirs;
   }
   // Another copy of a rollout that bills less is an older prefix: keep what we have.
-  const applied = ledger.replaceFile(fileId, { source, path, records, cursor, codexState }, switching);
+  const applied = ledger.replaceFile(fileId, { source, path, ...p }, p.switching);
   result.malformedRecords += applied.malformed;
-  if (applied.released && source === 'claude') flagSiblings(ledger, fileId, path);
+  if (applied.released && source === 'claude') dirs.push(dirname(path));
+  return dirs;
+}
+
+/**
+ * Re-derives ownership in Claude directories where a key was released or claimed out of order:
+ * every live file there is read whole, then the readable ones let go of their keys and are applied
+ * in seq order. A file that can't be read keeps its flag, buckets and keys until it can.
+ */
+function rederive(ledger: Ledger, dirs: Set<string>, targets: Target[], zstd: ZstdFn | null, opts: ScanOptions, result: ScanResult): void {
+  for (const id of ledger.fileIds()) {
+    const entry = ledger.file(id)!;
+    if (entry.source === 'claude' && dirs.has(dirname(entry.path))) ledger.markNeedsFullRead(id);
+  }
+  const inDirs = targets.filter((t) => t.source === 'claude' && dirs.has(dirname(t.path)));
+  const prepared: Prepared[] = [];
+  for (const target of bySeq(ledger, inDirs)) {
+    try {
+      const p = prepare(ledger, target, zstd, opts, result, true);
+      if (p) prepared.push(p);
+    } catch (err) {
+      result.filesSkipped++;
+      opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  for (const p of prepared) ledger.releaseOwnership(p.target.fileId);
+  for (const p of prepared) {
+    const { source, fileId, path } = p.target;
+    result.malformedRecords += ledger.replaceFile(fileId, { source, path, ...p }).malformed;
+  }
 }
 
 /**
  * Reads new lines from every Claude and Codex log into the ledger, in first-sight order.
- * - Siblings flagged for a whole-file read during the scan are read in follow-up passes.
- * - A file that is gone and acknowledged is dropped; its owned keys are tombstoned for 45 days.
+ * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
+ * - Claude directories where ownership changed are re-derived in one pass after the main pass.
+ * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
  * - Acknowledged files unchanged for 7 days are compacted.
  */
 export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   const result: ScanResult = { filesRead: 0, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 };
   const now = opts.now ?? Date.now();
   const zstd = opts.zstd === undefined ? defaultZstd() : opts.zstd;
-  if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-reading all logs.');
+  if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-uploading usage.');
   const targets: Target[] = [
     ...listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl']).map(
       (path): Target => ({ source: 'claude', fileId: path, path }),
     ),
-    ...codexTargets(listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null),
+    ...codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null),
   ];
-  const run = (target: Target): void => {
+  for (const t of [...targets].sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
+    ledger.discover(t.fileId, t.source, t.path);
+  }
+
+  const dirs = new Set<string>();
+  for (const target of bySeq(ledger, targets)) {
     try {
-      scanFile(ledger, target, zstd, opts, result);
+      const p = prepare(ledger, target, zstd, opts, result, false);
+      if (p) for (const dir of apply(ledger, p, result)) dirs.add(dir);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
-  };
-
-  // A flagged file that can't be read whole stays flagged (persisted) and is retried next scan.
-  const failed = new Set<string>();
-  const runTracked = (target: Target): void => {
-    run(target);
-    if (ledger.file(target.fileId)?.needsFullRead) failed.add(target.fileId);
-  };
-  for (const target of bySeq(ledger, targets)) runTracked(target);
-  for (let pass = 0; pass < MAX_FOLLOW_UP_PASSES; pass++) {
-    const pending = targets.filter((t) => ledger.file(t.fileId)?.needsFullRead && !failed.has(t.fileId));
-    if (pending.length === 0) break;
-    for (const target of bySeq(ledger, pending)) runTracked(target);
   }
+  if (dirs.size > 0) rederive(ledger, dirs, targets, zstd, opts, result);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that.
