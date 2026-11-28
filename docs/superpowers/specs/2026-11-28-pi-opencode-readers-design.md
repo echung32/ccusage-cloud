@@ -150,7 +150,8 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
 - **Gone sessions:** a session absent from a database that was read successfully is treated like
   a gone file (`dropFile`, tombstoned); if the database itself can't be read, nothing is dropped.
 - **Old layout:** when `session_message` is missing, read `message` + `session` with the same
-  mapping. Covered by a synthetic fixture only.
+  mapping. Sessions are the union of `session` ids and message `session_id`s, so a session row
+  left without messages is listed with count 0 and uploads an empty replacement (final review I4). Covered by a synthetic fixture only.
 
 ### Scan integration
 

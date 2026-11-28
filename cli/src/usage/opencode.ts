@@ -217,19 +217,32 @@ function openOld(db: SqliteDb, tables: Set<string>): Omit<OpenCodeDb, 'close'> {
      WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY session_id`,
   );
   const messages = db.prepare(`SELECT data FROM message WHERE session_id = ? ORDER BY ${created}, id`);
-  const hasDirectory = tables.has('session') && columns('session').has('directory');
-  const listDirs = hasDirectory ? db.prepare('SELECT id, directory FROM session') : null;
+  const sessionCols = tables.has('session') ? columns('session') : new Set<string | null>();
+  const hasDirectory = sessionCols.has('id') && sessionCols.has('directory');
+  const listSessionRows = sessionCols.has('id')
+    ? db.prepare(`SELECT id${hasDirectory ? ', directory' : ''} FROM session WHERE id IS NOT NULL`)
+    : null;
   const getDir = hasDirectory ? db.prepare('SELECT directory FROM session WHERE id = ?') : null;
 
   return {
     sessions() {
-      const dirs = new Map(listDirs ? rows(listDirs).map((r) => [str(r['id']), str(r['directory']) ?? '']) : []);
-      return rows(listSessions).flatMap((s) => {
+      const dirs = new Map<string, string>();
+      for (const r of listSessionRows ? rows(listSessionRows) : []) {
+        const id = str(r['id']);
+        if (id !== null) dirs.set(id, str(r['directory']) ?? '');
+      }
+      const stats = new Map<string, Row>();
+      for (const s of rows(listSessions)) {
         const id = str(s['id']);
-        if (id === null) return [];
+        if (id !== null) stats.set(id, s);
+      }
+      // A session row without messages is an emptied session, not a gone one: count 0.
+      const ids = [...new Set([...dirs.keys(), ...stats.keys()])].sort();
+      return ids.map((id) => {
+        const s = stats.get(id) ?? {};
         // No seq in this layout: every message counts, with no fork cutoff.
         const sig = signature(num(s['n']) ?? 0, num(s['t']) ?? 0, null, null, num(s['len']) ?? 0);
-        return [{ id, cwd: dirs.get(id) ?? '', signature: sig }];
+        return { id, cwd: dirs.get(id) ?? '', signature: sig };
       });
     },
     records(sessionId) {

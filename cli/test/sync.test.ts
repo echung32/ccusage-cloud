@@ -17,7 +17,7 @@ import { COLD_MS, fileKeyOf, Ledger } from '../src/usage/ledger';
 import { piFileId, scanAll } from '../src/usage/scan';
 import type { DirtyFile } from '../src/usage/ledger';
 import type { SqliteModule } from '../src/usage/opencode';
-import { addOpenCodeReply, deleteOpenCodeSession, writeOpenCodeDb } from './opencode-fixture';
+import { addOpenCodeReply, createOldDb, deleteOpenCodeSession, oldAssistant, openWritable, writeOpenCodeDb } from './opencode-fixture';
 import {
   canonical,
   logEnv,
@@ -840,6 +840,28 @@ describe('syncUsage', () => {
       expect(rec.server.rowsOf(B)).toHaveLength(1);
       expect(rec.bodies).toHaveLength(1);
       expect(Ledger.load(ledgerPath).dirtyFiles()).toEqual([]);
+    });
+
+    it('I4: an old-layout session emptied of its messages uploads an empty replacement', async () => {
+      const dir = join(home, '.local', 'share', 'opencode');
+      mkdirSync(dir, { recursive: true });
+      const db = join(dir, 'opencode.db');
+      const at = Date.parse('2026-10-08T11:05:00.000Z');
+      const data = oldAssistant({ cwd: '/w/a', created: at, tokens: { input: 1, output: 10 } });
+      createOldDb(db, [{ id: 'm1', sessionId: 'ses_a', timeCreated: at, timeUpdated: at, data }], {
+        sessions: [{ id: 'ses_a', directory: '/w/a' }],
+      });
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(rec.server.totalTokens()).toBe(11);
+      const w = openWritable(db);
+      w.prepare('DELETE FROM message WHERE id = ?').run('m1');
+      w.close();
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, chunks: 1, filesRead: 1 });
+      expect(rec.server.totalTokens()).toBe(0);
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+      expect(rec.server.totalTokens()).toBe(0);
+      expect(opencodeIds()).toEqual(['opencode:ses_a']);
     });
 
     it('Review Focus 1: a corrupt database is skipped with one log line; its entries stay and Claude still syncs', async () => {

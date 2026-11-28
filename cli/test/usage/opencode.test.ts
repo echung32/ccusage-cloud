@@ -260,6 +260,21 @@ describe('old layout', () => {
     expect(sessions()).toEqual(ss);
   });
 
+  it('I4: lists a session row without messages with count 0, alongside message-only sessions', () => {
+    createOldDb(dbPath, oldRows, {
+      sessions: [
+        { id: 'ses_a', directory: '/w/a' },
+        { id: 'ses_e', directory: '/w/e' },
+      ],
+    });
+    expect(sessions().map((s) => [s.id, s.cwd, s.signature.size])).toEqual([
+      ['ses_a', '/w/a', 4],
+      ['ses_b', '', 1],
+      ['ses_e', '/w/e', 0],
+    ]);
+    expect(records('ses_e')).toEqual([]);
+  });
+
   it('falls back to time_created when time_updated is absent', () => {
     createOldDb(dbPath, oldRows, { withTimeUpdated: false });
     expect(sig('ses_a')?.mtimeMs).toBe(T0 + 5);
