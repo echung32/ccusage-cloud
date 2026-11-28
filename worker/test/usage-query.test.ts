@@ -6,7 +6,7 @@ import { usageQuery } from '../src/usage_query';
 import type { UsageQuery, UsageResponse } from '../src/usage_types';
 import { parseRateTable, serializeRateTable } from '../src/pricing';
 import { loadRateTable } from '../src/prices';
-import { READ_RATE_LIMIT, READ_RATE_WINDOW } from '../src/viewer_ratelimit';
+import { callWorker, recordingLimiter } from './worker-env';
 import sample from './fixtures/litellm-sample.json';
 
 beforeAll(() => installJwks());
@@ -606,11 +606,11 @@ describe('GET /api/usage', () => {
 
   it('uses viewerRateLimit', async () => {
     const { userId } = await owner();
-    const bucket = Math.floor(Math.floor(Date.now() / 1000) / READ_RATE_WINDOW);
-    const key = `rl:viewer:${userId}:${bucket}`;
-    await env.RATE_LIMITS.put(key, String(READ_RATE_LIMIT - 1), { expirationTtl: READ_RATE_WINDOW + 60 });
-    expect((await asViewer(userId, '/api/usage')).status).toBe(200);
-    expect(Number(await env.RATE_LIMITS.get(key))).toBe(READ_RATE_LIMIT);
-    expect((await asViewer(userId, '/api/usage')).status).toBe(429);
+    const request = async () =>
+      new Request('https://example.com/api/usage', { headers: { authorization: `Bearer ${await mintToken({ sub: userId })}` } });
+    const allowed = recordingLimiter(true);
+    expect((await callWorker(await request(), { VIEWER_RATE_LIMIT: allowed })).status).toBe(200);
+    expect(allowed.keys).toEqual([`viewer:${userId}`]);
+    expect((await callWorker(await request(), { VIEWER_RATE_LIMIT: recordingLimiter(false) })).status).toBe(429);
   });
 });

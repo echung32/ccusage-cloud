@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { ingestUsageFiles, INGEST_STATEMENTS } from '../src/usage_ingest';
 import type { UsageFilePayload } from '../src/schema';
 import { seedDevice, seedSession } from './seed';
+import { callWorker, recordingLimiter } from './worker-env';
 
 // These tests ingest the unlisted model `claude-x`. A price refresh attempted just now keeps the
 // route's background refresh (tested in prices.test.ts) from firing in every one of them.
@@ -249,10 +250,15 @@ describe('POST /ingest/usage: auth & validation', () => {
 
   it('429s once the /ingest rate limit is used up', async () => {
     const { token, deviceId } = await seedDevice(env);
-    const window = Math.floor(Math.floor(Date.now() / 1000) / 60);
-    await env.RATE_LIMITS.put(`rl:ingest-usage:${deviceId}:${window}`, '600');
-    const res = await postRaw(token, { files: [entry()] });
+    const limiter = recordingLimiter(false);
+    const request = new Request('https://example.com/ingest/usage', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ files: [entry()] }),
+    });
+    const res = await callWorker(request, { DEVICE_RATE_LIMIT: limiter });
     expect(res.status).toBe(429);
+    expect(limiter.keys).toEqual([`ingest-usage:${deviceId}`]);
   });
 
   it('updates the device last_seen_at', async () => {
@@ -273,12 +279,11 @@ describe('GET /ingest/state', () => {
 
   it('429s once the /ingest rate limit is used up', async () => {
     const { token, deviceId } = await seedDevice(env);
-    const window = Math.floor(Math.floor(Date.now() / 1000) / 60);
-    await env.RATE_LIMITS.put(`rl:ingest-state:${deviceId}:${window}`, '600');
-    const res = await SELF.fetch('https://example.com/ingest/state', {
-      headers: { authorization: `Bearer ${token}` },
-    });
+    const limiter = recordingLimiter(false);
+    const request = new Request('https://example.com/ingest/state', { headers: { authorization: `Bearer ${token}` } });
+    const res = await callWorker(request, { DEVICE_RATE_LIMIT: limiter });
     expect(res.status).toBe(429);
+    expect(limiter.keys).toEqual([`ingest-state:${deviceId}`]);
   });
 
   it('lists only this device’s files', async () => {

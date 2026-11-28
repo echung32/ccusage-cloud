@@ -15,7 +15,7 @@ import { maybeRefreshForModels, refreshPrices } from "./prices";
 import { apiRoutes } from "./api";
 import { readApiRoutes } from "./read_api";
 import { bootstrapRoutes } from "./bootstrap";
-import { rateLimit } from "./ratelimit";
+import { allow } from "./ratelimit";
 import { safeLog } from "./log";
 import { redeemEnrollCode } from "./enroll";
 
@@ -42,14 +42,13 @@ app.use(
 
 app.get("/health", (c) => c.json({ ok: true }));
 
+// Device endpoints are limited per device and endpoint by DEVICE_RATE_LIMIT (600 requests a
+// minute, wrangler.jsonc), which fails open (ratelimit.ts).
+
 app.post("/ingest", deviceAuth, async (c) => {
-  const rl = await rateLimit(
-    c.env.RATE_LIMITS,
-    `ingest:${c.var.device.deviceId}`,
-    600,
-    60,
-  );
-  if (!rl.ok) return c.json({ error: "rate limited" }, 429);
+  if (!(await allow(c.env.DEVICE_RATE_LIMIT, `ingest:${c.var.device.deviceId}`))) {
+    return c.json({ error: "rate limited" }, 429);
+  }
   const body = await c.req.json().catch(() => null);
   const parsed = v.safeParse(IngestSchema, body);
   if (!parsed.success) {
@@ -70,13 +69,9 @@ app.post("/ingest", deviceAuth, async (c) => {
 });
 
 app.post("/ingest/daily", deviceAuth, async (c) => {
-  const rl = await rateLimit(
-    c.env.RATE_LIMITS,
-    `ingest-daily:${c.var.device.deviceId}`,
-    600,
-    60,
-  );
-  if (!rl.ok) return c.json({ error: "rate limited" }, 429);
+  if (!(await allow(c.env.DEVICE_RATE_LIMIT, `ingest-daily:${c.var.device.deviceId}`))) {
+    return c.json({ error: "rate limited" }, 429);
+  }
   const body = await c.req.json().catch(() => null);
   const parsed = v.safeParse(IngestDailySchema, body);
   if (!parsed.success) {
@@ -140,13 +135,9 @@ async function readCapped(
 
 // The CLI's own reader: per-file, rev-tagged hourly buckets (R31).
 app.post("/ingest/usage", deviceAuth, async (c) => {
-  const rl = await rateLimit(
-    c.env.RATE_LIMITS,
-    `ingest-usage:${c.var.device.deviceId}`,
-    600,
-    60,
-  );
-  if (!rl.ok) return c.json({ error: "rate limited" }, 429);
+  if (!(await allow(c.env.DEVICE_RATE_LIMIT, `ingest-usage:${c.var.device.deviceId}`))) {
+    return c.json({ error: "rate limited" }, 429);
+  }
   // R35: the body is bound to D1 as one string, so cap it by its declared size before reading,
   // and by its real size while reading.
   const declared = Number(c.req.header("content-length"));
@@ -183,13 +174,9 @@ app.post("/ingest/usage", deviceAuth, async (c) => {
 });
 
 app.get("/ingest/state", deviceAuth, async (c) => {
-  const rl = await rateLimit(
-    c.env.RATE_LIMITS,
-    `ingest-state:${c.var.device.deviceId}`,
-    600,
-    60,
-  );
-  if (!rl.ok) return c.json({ error: "rate limited" }, 429);
+  if (!(await allow(c.env.DEVICE_RATE_LIMIT, `ingest-state:${c.var.device.deviceId}`))) {
+    return c.json({ error: "rate limited" }, 429);
+  }
   const { userId, deviceId } = c.var.device;
   return c.json({ files: await usageState(c.env.DB, userId, deviceId) });
 });
