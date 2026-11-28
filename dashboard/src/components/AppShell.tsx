@@ -40,6 +40,10 @@ export function AppShell({
       <main id="main" tabIndex={-1}>
         {children}
       </main>
+      <footer className="footer">
+        {/* Built from the repository's THIRD_PARTY_NOTICES.md (astro.config.mjs). */}
+        <a href="/THIRD_PARTY_NOTICES.txt">Third-party notices</a>
+      </footer>
     </div>
   );
 }

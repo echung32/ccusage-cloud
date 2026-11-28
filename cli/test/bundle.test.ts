@@ -33,6 +33,15 @@ describe('standalone bundle', () => {
     expect(external).toEqual([]);
   });
 
+  it('I9 (R52): carries the T3 Code MIT notice as a legal comment', () => {
+    const src = readFileSync(bundleSrc, 'utf8');
+    const banner = src.slice(0, src.indexOf('*/') + 2);
+    expect(banner.startsWith('/*!')).toBe(true);
+    expect(banner).toContain('Copyright (c) 2026 T3 Tools Inc.');
+    expect(banner).toContain('Permission is hereby granted, free of charge, to any person obtaining a copy');
+    expect(banner).toContain('The above copyright notice and this permission notice shall be included in all');
+  });
+
   it('node cli.js --help exits 0 and lists enroll and sync', () => {
     const output = execSync('node cli.js --help', { cwd: tempDir }).toString();
     expect(output).toContain('enroll');

@@ -50,4 +50,17 @@ describe("AppShell", () => {
     expect(brand).toHaveAttribute("href", "/");
     expect(nav).not.toContainElement(brand);
   });
+
+  it("I9 (R52): links the third-party notices from the footer", () => {
+    render(
+      <AppShell active="/">
+        <p>Content</p>
+      </AppShell>,
+    );
+    const footer = screen.getByRole("contentinfo");
+    expect(within(footer).getByRole("link", { name: "Third-party notices" })).toHaveAttribute(
+      "href",
+      "/THIRD_PARTY_NOTICES.txt",
+    );
+  });
 });
