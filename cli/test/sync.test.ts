@@ -909,6 +909,23 @@ describe('syncUsage', () => {
       expect(await syncUsage(cfg, opts(rec.fetchFn, { rescan: true }))).toMatchObject({ uploaded: 2, filesRead: 2 });
       expect(rec.bodies[1]!.files.map((f) => f.fileKey).sort()).toEqual([A, B].sort());
     });
+
+    it("keeps sessions recorded from another database's path when OPENCODE_DATA_DIR switches", async () => {
+      writeOpenCodeDb(home, SESSIONS);
+      const otherDir = join(home, 'other-opencode');
+      writeOpenCodeDb(home, [{ id: 'ses_c', replies: 1 }], otherDir);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      const other = withScan(rec.fetchFn, { env: { ...logEnv(home), OPENCODE_DATA_DIR: otherDir } });
+      expect(await syncUsage(cfg, other)).toMatchObject({ uploaded: 1, filesRead: 1 });
+      expect(rec.bodies[1]!.files.map((f) => f.fileKey)).toEqual([fileKeyOf('opencode:ses_c')]);
+      expect(opencodeIds()).toEqual(['opencode:ses_a', 'opencode:ses_b', 'opencode:ses_c']);
+      // Back: the unchanged sessions aren't re-read or re-sent, and ses_c keeps its entry.
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toEqual({ uploaded: 0, chunks: 0, filesRead: 0, rejected: 0 });
+      expect(rec.bodies).toHaveLength(2);
+      expect(opencodeIds()).toEqual(['opencode:ses_a', 'opencode:ses_b', 'opencode:ses_c']);
+      expect(skippedLogs()).toEqual([]);
+    });
   });
 });
 

@@ -176,11 +176,14 @@ function reply(sessionId: string, n: number): V2Message {
 }
 
 /**
- * Writes `<home>/.local/share/opencode/opencode.db` (v2 layout) with `replies` assistant rows per
- * session, and returns its path. `logEnv(home)` points OPENCODE_DATA_DIR at that directory.
+ * Writes `opencode.db` (v2 layout) in `dir`, by default `<home>/.local/share/opencode` (where
+ * `logEnv(home)` points OPENCODE_DATA_DIR), with `replies` assistant rows per session; returns its path.
  */
-export function writeOpenCodeDb(home: string, sessions: Array<{ id: string; directory?: string; replies: number }>): string {
-  const dir = join(home, '.local', 'share', 'opencode');
+export function writeOpenCodeDb(
+  home: string,
+  sessions: Array<{ id: string; directory?: string; replies: number }>,
+  dir = join(home, '.local', 'share', 'opencode'),
+): string {
   mkdirSync(dir, { recursive: true });
   const path = join(dir, 'opencode.db');
   createV2Db(

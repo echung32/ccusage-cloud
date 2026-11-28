@@ -380,7 +380,7 @@ const PI_SKIP_DIRS = ['subagent-artifacts'];
  *   couldn't read them all repeats on the next scan, and so does one this scan's `sources` keeps
  *   from reading every deduped source.
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days; so is an OpenCode
- *   session missing from a database this scan read.
+ *   session missing from the database at its entry's path, when this scan read that database.
  * - Acknowledged files unchanged for 7 days are compacted.
  * - `dropGone: false` and `compact: false` turn those two off.
  * - `sources` limits all of it, except compaction, to the given sources' files.
@@ -439,14 +439,15 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,
   // unless it is compacted: a pending compacted file (--rescan) has no buckets left to send.
-  // An OpenCode session is gone only when this scan read OpenCode's database and it isn't there.
+  // An OpenCode session is gone only when this scan read the database at its entry's path and it
+  // isn't there; one recorded from another database (another OPENCODE_DATA_DIR) keeps its entry.
   if (opts.dropGone !== false) {
     const present = new Set([...targets, ...openCodeTargets].map((t) => t.fileId));
     for (const fileId of ledger.fileIds()) {
       const entry = ledger.file(fileId)!;
       if (!sources.has(entry.source)) continue;
       if (present.has(fileId) || (ledger.isDirty(fileId) && entry.buckets !== null)) continue;
-      const gone = entry.source === 'opencode' ? oc?.ok === true : isGone(entry.path);
+      const gone = entry.source === 'opencode' ? oc?.ok === true && entry.path === oc.path : isGone(entry.path);
       if (gone) ledger.dropFile(fileId, now);
     }
   }
