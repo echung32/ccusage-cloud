@@ -1,9 +1,6 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Config } from './config';
-import { acquireLock, type LedgerLock, type LockHooks } from './ledger-lock';
-
-export { LedgerBusyError, LedgerLockLostError } from './ledger-lock';
 import { Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
 import type { UsageBucket } from './usage/types';
@@ -17,7 +14,30 @@ export interface SyncOpts {
   /** Re-read every file whole and re-upload it as a complete set, empty files included (R27). */
   rescan?: boolean;
   scan?: Partial<ScanOptions>;
-  lockHooks?: LockHooks;
+  /** Clock for the run's rev (R30); defaults to Date.now. */
+  now?: () => number;
+}
+
+/** What the server says about each file entry of a request (R30). */
+interface IngestResponse {
+  files: Array<{ fileKey: string; accepted: boolean }>;
+}
+
+function parseIngestResponse(text: string): IngestResponse {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  const files = (body as { files?: unknown } | null)?.files;
+  if (
+    !Array.isArray(files) ||
+    !files.every((f) => typeof f?.fileKey === 'string' && typeof f?.accepted === 'boolean')
+  ) {
+    throw new Error(`unexpected response from /ingest/usage: ${text.slice(0, 200)}`);
+  }
+  return { files };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -28,7 +48,7 @@ async function postJson(
   token: string,
   fetchFn: typeof fetch,
   retries: number,
-): Promise<void> {
+): Promise<string> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let status = 0;
@@ -38,7 +58,7 @@ async function postJson(
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
         body: JSON.stringify(body),
       });
-      if (res.ok) return;
+      if (res.ok) return await res.text();
       status = res.status;
       if (status < 500) throw new Error(`request failed: ${status} ${await res.text()}`);
       lastErr = new Error(`request failed: ${status}`);
@@ -105,10 +125,11 @@ export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
 }
 
 /** The `POST /ingest/usage` form of a segment: token channels flattened onto each bucket. */
-function toWire(segment: Segment) {
+function toWire(segment: Segment, rev: number) {
   return {
     fileKey: segment.file.fileKey,
     source: segment.file.source,
+    rev,
     replace: segment.replace,
     buckets: segment.buckets.map((b) => ({
       hour: b.hour,
@@ -149,79 +170,76 @@ function saveLastSyncAt(ledgerFile: string, at: number): void {
   chmodSync(path, 0o600);
 }
 
-/** Saves the ledger only while this process still holds the lock (R29). */
-function checkpoint(ledger: Ledger, path: string, lock: LedgerLock): void {
-  lock.assertOwned();
-  ledger.save(path);
-  lock.refresh();
-}
-
 function scanOptions(cfg: Config, opts: SyncOpts): ScanOptions {
   return { redact: cfg.redactProjects ?? false, log: (m) => console.warn(m), ...opts.scan };
 }
 
 /**
  * Reads new log lines into the ledger, then uploads every dirty file's complete bucket set.
- * - Holds the ledger lock throughout; throws LedgerBusyError if another sync holds it.
- * - Every dirty file is marked pending (and saved) before the first request, and stays dirty
- *   until its last segment is acknowledged (R27).
- * - The ledger is saved after the scan and after each acknowledged request, so a failed sync
- *   resumes where it stopped.
+ * - Every dirty file is marked pending before the first request and stays dirty until its last
+ *   segment is accepted (R27).
+ * - The run's rev, saved with the ledger before the first request, goes on every file entry. The
+ *   server rejects a file entry fenced off by a newer run (R30); that file's remaining segments
+ *   are not sent and it stays dirty, for the next sync to re-upload.
+ * - The ledger is saved after the scan and after each request, so a failed sync resumes where it
+ *   stopped. Overlapping runs are safe: a stale save only causes re-uploads.
  * - `rescan` keeps the ledger's acknowledgements, seqs and tombstones but re-reads every file
  *   whole and re-uploads it, empty files included.
  */
 export async function syncUsage(
   cfg: Config,
   opts: SyncOpts = {},
-): Promise<{ uploaded: number; chunks: number; filesRead: number }> {
+): Promise<{ uploaded: number; chunks: number; filesRead: number; rejected: number }> {
   const fetchFn = opts.fetchFn ?? fetch;
   const chunkSize = opts.chunkSize ?? 500;
   const retries = opts.retries ?? 3;
   const path = opts.ledgerPath ?? defaultLedgerPath();
   assertChunkSize(chunkSize);
 
-  const lock = acquireLock(path, opts.lockHooks);
-  try {
-    const ledger = Ledger.load(path);
-    if (opts.rescan) ledger.markAllForRescan();
-    const { filesRead } = scanAll(ledger, scanOptions(cfg, opts));
-    const dirty = ledger.dirtyFiles();
-    ledger.markPending(dirty.map((f) => f.fileKey));
-    checkpoint(ledger, path, lock);
+  const ledger = Ledger.load(path);
+  if (opts.rescan) ledger.markAllForRescan();
+  const { filesRead } = scanAll(ledger, scanOptions(cfg, opts));
+  const dirty = ledger.dirtyFiles();
+  ledger.markPending(dirty.map((f) => f.fileKey));
+  const rev = ledger.nextRev((opts.now ?? Date.now)());
+  ledger.save(path);
 
-    let uploaded = 0;
-    let chunks = 0;
-    for (const chunk of chunkFiles(dirty, chunkSize)) {
-      const body = { files: chunk.map(toWire) };
-      lock.assertOwned();
-      await postJson(new URL('/ingest/usage', cfg.serverUrl), body, cfg.token, fetchFn, retries);
+  const rejected = new Set<string>();
+  let uploaded = 0;
+  let chunks = 0;
+  for (const chunk of chunkFiles(dirty, chunkSize)) {
+    // A file rejected earlier in this run sends none of its remaining segments.
+    const segments = chunk.filter((s) => !rejected.has(s.file.fileKey));
+    if (segments.length === 0) continue;
+    const body = { files: segments.map((s) => toWire(s, rev)) };
+    const text = await postJson(new URL('/ingest/usage', cfg.serverUrl), body, cfg.token, fetchFn, retries);
+    const accepted = new Set(parseIngestResponse(text).files.filter((f) => f.accepted).map((f) => f.fileKey));
+    const clean: string[] = [];
+    for (const s of segments) {
+      if (!accepted.has(s.file.fileKey)) {
+        rejected.add(s.file.fileKey);
+        continue;
+      }
+      uploaded += s.buckets.length;
       // A file cut short mid-way stays dirty, so the next sync resends it whole, starting with replace.
-      ledger.markClean(chunk.filter((s) => s.last).map((s) => s.file.fileKey));
-      checkpoint(ledger, path, lock);
-      uploaded += chunk.reduce((n, s) => n + s.buckets.length, 0);
-      chunks += 1;
+      if (s.last) clean.push(s.file.fileKey);
     }
-    lock.assertOwned();
-    saveLastSyncAt(path, Date.now());
-    return { uploaded, chunks, filesRead };
-  } finally {
-    lock.release();
+    ledger.markClean(clean);
+    ledger.save(path);
+    chunks += 1;
   }
+  saveLastSyncAt(path, Date.now());
+  return { uploaded, chunks, filesRead, rejected: rejected.size };
 }
 
-/** Scans without uploading and saves the ledger, so it works offline. Takes the ledger lock. */
+/** Scans without uploading and saves the ledger, so it works offline. */
 export function usageStatus(
   cfg: Config,
-  opts: Pick<SyncOpts, 'ledgerPath' | 'scan' | 'lockHooks'> = {},
+  opts: Pick<SyncOpts, 'ledgerPath' | 'scan'> = {},
 ): { files: number; buckets: number; dirtyFiles: number; lastSyncAt: number | null } {
   const path = opts.ledgerPath ?? defaultLedgerPath();
-  const lock = acquireLock(path, opts.lockHooks);
-  try {
-    const ledger = Ledger.load(path);
-    scanAll(ledger, scanOptions(cfg, opts));
-    checkpoint(ledger, path, lock);
-    return { ...ledger.stats(), lastSyncAt: lastSyncAt(path) };
-  } finally {
-    lock.release();
-  }
+  const ledger = Ledger.load(path);
+  scanAll(ledger, scanOptions(cfg, opts));
+  ledger.save(path);
+  return { ...ledger.stats(), lastSyncAt: lastSyncAt(path) };
 }

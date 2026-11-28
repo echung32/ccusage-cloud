@@ -91,35 +91,63 @@ export type WireBucket = Record<string, unknown> & {
 export interface WireFile {
   fileKey: string;
   source: string;
+  rev: number;
   replace: boolean;
   buckets: WireBucket[];
 }
 
 const wireKey = (b: WireBucket) => [b.hour, b.sessionId, b.model, b.speed, b.projectPath].join('\t');
 
+/**
+ * What the server holds (R8, R26, R30): each file's rows by bucket key, plus the rev that last
+ * replaced them.
+ * - `rev` < stored: rejected.
+ * - `rev` == stored: applied (a retry or a continuation).
+ * - `rev` > stored with `replace: true`: applied, and the stored rev updated.
+ * - `rev` > stored with `replace: false`: rejected.
+ * `replace: true` deletes the file's rows, then inserts; `replace: false` upserts.
+ */
+export class SimServer extends Map<string, Map<string, WireBucket>> {
+  revs = new Map<string, number>();
+
+  apply(body: { files: WireFile[] }): { files: Array<{ fileKey: string; accepted: boolean }> } {
+    return {
+      files: body.files.map((f) => {
+        const stored = this.revs.get(f.fileKey) ?? Number.NEGATIVE_INFINITY;
+        const accepted = f.rev === stored || (f.rev > stored && f.replace);
+        if (accepted) {
+          this.revs.set(f.fileKey, f.rev);
+          const rows = f.replace ? new Map<string, WireBucket>() : (this.get(f.fileKey) ?? new Map<string, WireBucket>());
+          for (const b of f.buckets) rows.set(wireKey(b), b);
+          this.set(f.fileKey, rows);
+        }
+        return { fileKey: f.fileKey, accepted };
+      }),
+    };
+  }
+}
+
 export interface Recorded {
   fetchFn: typeof fetch;
   urls: string[];
   bodies: Array<{ files: WireFile[] }>;
   headers: Array<Record<string, string>>;
-  /**
-   * What the server holds (R8 + R26): `replace: true` deletes the file's rows, then inserts;
-   * `replace: false` upserts by bucket key.
-   */
-  server: Map<string, Map<string, WireBucket>>;
+  server: SimServer;
 }
 
-/** Applies an acknowledged request to a simulated server. */
-export function applyToServer(server: Recorded['server'], body: { files: WireFile[] }): void {
-  for (const f of body.files) {
-    const rows = f.replace ? new Map<string, WireBucket>() : (server.get(f.fileKey) ?? new Map<string, WireBucket>());
-    for (const b of f.buckets) rows.set(wireKey(b), b);
-    server.set(f.fileKey, rows);
-  }
+/**
+ * Per call, in order (then 200): a status that fails without applying, or `'lost'`, which
+ * applies the request and then answers 503 (the response never arrived).
+ */
+export type FakeStatus = number | 'lost';
+
+export interface FetchOpts {
+  /** Runs before the server sees each request, e.g. to interleave another sync. */
+  before?: (body: { files: WireFile[] }, call: number) => void | Promise<void>;
 }
 
-/** A fake fetch that records every call. `statuses` are returned in order, then 200. */
-export function recordingFetch(statuses: number[] = [], server: Recorded['server'] = new Map()): Recorded {
+/** A fake fetch that records every call and answers like the server would. */
+export function recordingFetch(statuses: FakeStatus[] = [], server = new SimServer(), opts: FetchOpts = {}): Recorded {
   const rec: Omit<Recorded, 'fetchFn'> = { urls: [], bodies: [], headers: [], server };
   let call = 0;
   const fetchFn = (async (url: string | URL, init?: RequestInit) => {
@@ -127,15 +155,21 @@ export function recordingFetch(statuses: number[] = [], server: Recorded['server
     rec.headers.push({ ...(init?.headers as Record<string, string>) });
     const body = JSON.parse(String(init?.body)) as { files: WireFile[] };
     rec.bodies.push(body);
-    const status = statuses[call++] ?? 200;
-    if (status === 200) applyToServer(rec.server, body);
-    return new Response(status === 200 ? '{}' : 'error', { status });
+    const n = call++;
+    await opts.before?.(body, n);
+    const status = statuses[n] ?? 200;
+    if (status === 'lost') {
+      rec.server.apply(body);
+      return new Response('lost', { status: 503 });
+    }
+    if (status !== 200) return new Response('error', { status });
+    return new Response(JSON.stringify(rec.server.apply(body)), { status: 200 });
   }) as unknown as typeof fetch;
   return { ...rec, fetchFn };
 }
 
 /** A server map in a canonical order, for comparing two runs. */
-export function canonical(server: Recorded['server']): [string, string[]][] {
+export function canonical(server: SimServer): [string, string[]][] {
   return [...server.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, rows]) => [k, [...rows.values()].map((b) => JSON.stringify(b)).sort()]);

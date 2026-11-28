@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config';
-import { chunkFiles, lastSyncAt, LedgerLockLostError, syncUsage, type SyncOpts } from '../src/sync';
+import { chunkFiles, lastSyncAt, syncUsage, type SyncOpts } from '../src/sync';
 import { Ledger } from '../src/usage/ledger';
 import type { DirtyFile } from '../src/usage/ledger';
-import { canonical, logEnv, recordingFetch, writeClaudeFile, writeCodexFile } from './usage-fixtures';
+import { canonical, logEnv, recordingFetch, SimServer, writeClaudeFile, writeCodexFile } from './usage-fixtures';
 
 const cfg: Config = { serverUrl: 'https://api.example.dev', token: 'cccloud_xyz' };
 
@@ -41,7 +41,7 @@ describe('syncUsage', () => {
     writeCodexFile(home, { turns: 2 });
     const rec = recordingFetch();
     const first = await syncUsage(cfg, opts(rec.fetchFn));
-    expect(first).toEqual({ uploaded: 7, chunks: 1, filesRead: 3 });
+    expect(first).toEqual({ uploaded: 7, chunks: 1, filesRead: 3, rejected: 0 });
     expect(rec.urls).toEqual(['https://api.example.dev/ingest/usage']);
     expect(rec.headers[0]!.authorization).toBe('Bearer cccloud_xyz');
     const files = rec.bodies[0]!.files;
@@ -68,7 +68,7 @@ describe('syncUsage', () => {
     expect(lastSyncAt(ledgerPath)).not.toBeNull();
 
     const second = await syncUsage(cfg, opts(rec.fetchFn));
-    expect(second).toEqual({ uploaded: 0, chunks: 0, filesRead: 0 });
+    expect(second).toEqual({ uploaded: 0, chunks: 0, filesRead: 0, rejected: 0 });
     expect(rec.bodies).toHaveLength(1);
   });
 
@@ -76,7 +76,7 @@ describe('syncUsage', () => {
     writeFiles(12, 100);
     const rec = recordingFetch();
     const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500 }));
-    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 12 });
+    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 12, rejected: 0 });
     expect(rec.bodies.map((b) => b.files.reduce((n, f) => n + f.buckets.length, 0))).toEqual([500, 500, 200]);
   });
 
@@ -152,7 +152,7 @@ describe('syncUsage', () => {
     const res = await syncUsage(cfg, opts(rec.fetchFn));
     expect(res.uploaded).toBe(0);
     expect(res.chunks).toBe(1);
-    expect(rec.bodies[1]!.files).toEqual([{ fileKey: key, source: 'claude', replace: true, buckets: [] }]);
+    expect(rec.bodies[1]!.files).toEqual([{ fileKey: key, source: 'claude', rev: expect.any(Number), replace: true, buckets: [] }]);
     expect(rec.server.get(key)!.size).toBe(0);
   });
 
@@ -160,7 +160,7 @@ describe('syncUsage', () => {
     writeClaudeFile(home, 'big', { hours: 1200 });
     const rec = recordingFetch();
     const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500 }));
-    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 1 });
+    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 1, rejected: 0 });
     expect(rec.bodies.map((b) => b.files.map((f) => [f.replace, f.buckets.length]))).toEqual([
       [[true, 500]],
       [[false, 500]],
@@ -196,7 +196,7 @@ describe('syncUsage', () => {
 
     const resumed = recordingFetch([], failing.server);
     const res = await syncUsage(cfg, opts(resumed.fetchFn, { chunkSize: 500 }));
-    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 0 });
+    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 0, rejected: 0 });
     expect(resumed.bodies.map((b) => b.files[0]!.replace)).toEqual([true, false, false]);
     expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
 
@@ -216,7 +216,7 @@ describe('syncUsage', () => {
     const resumed = recordingFetch([], failing.server);
     const res = await syncUsage(cfg, opts(resumed.fetchFn, { chunkSize: 500 }));
     expect(res).toMatchObject({ uploaded: 0, chunks: 1 });
-    expect(resumed.bodies[0]!.files).toEqual([{ fileKey: key, source: 'claude', replace: true, buckets: [] }]);
+    expect(resumed.bodies[0]!.files).toEqual([{ fileKey: key, source: 'claude', rev: expect.any(Number), replace: true, buckets: [] }]);
     expect(failing.server.get(key)!.size).toBe(0);
     expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
   });
@@ -227,19 +227,111 @@ describe('syncUsage', () => {
     }
   });
 
-  it('stops without saving when the lock is lost mid-sync (R29)', async () => {
-    writeFiles(2, 3);
-    const rec = recordingFetch();
-    const stealing = (async (url: string | URL, init?: RequestInit) => {
-      // Another process took the lock over (as stale) while this one was uploading.
-      writeFileSync(join(home, 'cfg', 'ledger.lock'), JSON.stringify({ pid: 1, at: Date.now() }));
-      return rec.fetchFn(url, init);
-    }) as typeof fetch;
-    await expect(syncUsage(cfg, opts(stealing, { chunkSize: 3 }))).rejects.toThrow(LedgerLockLostError);
-    expect(rec.bodies).toHaveLength(1); // no second request
-    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(2); // the acknowledgement was not saved
-    expect(lastSyncAt(ledgerPath)).toBeNull();
-    expect(existsSync(join(home, 'cfg', 'ledger.lock'))).toBe(true); // the new owner's lock stays
+  describe('server-side fencing (R30)', () => {
+    it('sends one rev per run on every file entry, monotonic even if the clock goes back', async () => {
+      writeFiles(2, 2);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn, { now: () => 5_000 }));
+      expect(rec.bodies[0]!.files.map((f) => f.rev)).toEqual([5_000, 5_000]);
+      expect(Ledger.load(ledgerPath).lastRev()).toBe(5_000);
+
+      writeClaudeFile(home, 's00', { hours: 3 });
+      await syncUsage(cfg, opts(rec.fetchFn, { now: () => 4_000 }));
+      expect(rec.bodies[1]!.files.map((f) => f.rev)).toEqual([5_001]);
+      expect(Ledger.load(ledgerPath).lastRev()).toBe(5_001);
+      await syncUsage(cfg, opts(rec.fetchFn, { now: () => 9_000 }));
+      expect(Ledger.load(ledgerPath).lastRev()).toBe(9_000); // a run with nothing to send still advances
+    });
+
+    it('saves lastRev before the first request', async () => {
+      writeFiles(1, 1);
+      let seen: number | undefined;
+      const rec = recordingFetch([], new SimServer(), { before: () => void (seen = Ledger.load(ledgerPath).lastRev()) });
+      await syncUsage(cfg, opts(rec.fetchFn, { now: () => 7_000 }));
+      expect(seen).toBe(7_000);
+    });
+
+    it('an older run arriving after a newer one is rejected and leaves its file dirty', async () => {
+      writeClaudeFile(home, 'f', { hours: 3 });
+      const server = new SimServer();
+      const newer = recordingFetch([], server);
+      // The older run has scanned and saved rev 1000; while its request is in flight, the log
+      // changes and a newer run (same ledger) uploads and finishes.
+      const older = recordingFetch([], server, {
+        before: async (_body, call) => {
+          if (call !== 0) return;
+          writeClaudeFile(home, 'f', { hours: 1 });
+          const res = await syncUsage(cfg, opts(newer.fetchFn, { now: () => 2_000 }));
+          expect(res).toMatchObject({ uploaded: 1, rejected: 0 });
+        },
+      });
+      const res = await syncUsage(cfg, opts(older.fetchFn, { now: () => 1_000 }));
+      expect(res).toEqual({ uploaded: 0, chunks: 1, filesRead: 1, rejected: 1 });
+      expect(older.bodies[0]!.files[0]!.rev).toBe(1_000);
+      expect(newer.bodies[0]!.files[0]!.rev).toBe(2_000);
+
+      // The server holds the newer run's set, whatever arrived last.
+      const clean = recordingFetch();
+      await syncUsage(cfg, { ...opts(clean.fetchFn), ledgerPath: join(home, 'clean', 'ledger.json') });
+      expect(canonical(server)).toEqual(canonical(clean.server));
+      expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(1); // the older run's save: re-upload next time
+
+      // The next run re-uploads it at a newer rev and converges.
+      const next = recordingFetch([], server);
+      const after = await syncUsage(cfg, opts(next.fetchFn, { now: () => 3_000 }));
+      expect(after).toMatchObject({ uploaded: 1, rejected: 0 });
+      expect(canonical(server)).toEqual(canonical(clean.server));
+      expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+    });
+
+    it('a retry at the same rev adds no duplicates', async () => {
+      writeClaudeFile(home, 'big', { hours: 1200 });
+      // Every request is applied once whose response is lost, then retried at the same rev.
+      const rec = recordingFetch(['lost', 200, 'lost', 200, 'lost', 200]);
+      const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500, retries: 3 }));
+      expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 1, rejected: 0 });
+      expect(rec.bodies).toHaveLength(6);
+      expect([...rec.server.values()][0]!.size).toBe(1200);
+      const clean = recordingFetch();
+      await syncUsage(cfg, { ...opts(clean.fetchFn, { chunkSize: 500 }), ledgerPath: join(home, 'clean', 'ledger.json') });
+      expect(canonical(rec.server)).toEqual(canonical(clean.server));
+    });
+
+    it('stops sending a file whose continuation was rejected by a newer rev', async () => {
+      writeClaudeFile(home, 'a-big', { hours: 1200 });
+      writeClaudeFile(home, 'b-small', { hours: 2 });
+      const rec = recordingFetch([], new SimServer(), {
+        before: (body, call) => {
+          // A newer run replaced the big file after this run's first segment landed.
+          if (call === 1) rec.server.revs.set(body.files[0]!.fileKey, Number.MAX_SAFE_INTEGER);
+        },
+      });
+      const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500 }));
+      const bigKey = rec.bodies[0]!.files[0]!.fileKey;
+      expect(rec.bodies.map((b) => b.files.map((f) => [f.fileKey === bigKey ? 'big' : 'small', f.replace]))).toEqual([
+        [['big', true]],
+        [['big', false]],
+        [['small', true]], // the big file's third segment is not sent
+      ]);
+      expect(res).toEqual({ uploaded: 502, chunks: 3, filesRead: 2, rejected: 1 });
+      const l = Ledger.load(ledgerPath);
+      expect(l.dirtyFiles().map((f) => f.fileKey)).toEqual([bigKey]);
+    });
+
+    it('treats a file missing from the response as not accepted', async () => {
+      writeFiles(1, 1);
+      const fetchFn = (async () => new Response(JSON.stringify({ files: [] }), { status: 200 })) as unknown as typeof fetch;
+      const res = await syncUsage(cfg, opts(fetchFn));
+      expect(res.rejected).toBe(1);
+      expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(1);
+    });
+
+    it('fails on a response without a files list', async () => {
+      writeFiles(1, 1);
+      const fetchFn = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+      await expect(syncUsage(cfg, opts(fetchFn))).rejects.toThrow(/unexpected response/);
+      expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(1);
+    });
   });
 
   it('4xx not retried', async () => {

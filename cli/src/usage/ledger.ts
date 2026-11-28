@@ -360,6 +360,20 @@ export class Ledger {
       }));
   }
 
+  /** The rev of the latest sync run; 0 before the first (R30). */
+  lastRev(): number {
+    return this.state.lastRev;
+  }
+
+  /**
+   * Starts a sync run (R30): its rev is `now`, or one past the last rev if the clock went back,
+   * so revs from one ledger only ever grow. The caller saves before sending anything.
+   */
+  nextRev(now: number): number {
+    this.state.lastRev = Math.max(Math.trunc(now), this.state.lastRev + 1);
+    return this.state.lastRev;
+  }
+
   /** Before an upload's first request: the files stay dirty until markClean, whatever they hash to (R27). */
   markPending(fileKeys: string[]): void {
     for (const fileKey of fileKeys) {

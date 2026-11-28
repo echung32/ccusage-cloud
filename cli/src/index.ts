@@ -1,6 +1,8 @@
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, type Config } from './config';
+import { tryLock } from './ledger-lock';
+import { ledgerPath } from './usage/ledger';
 
 const HELP = `ccusage-cloud - sync local Claude Code and Codex usage to a ccusage-cloud server
 
@@ -110,18 +112,21 @@ export async function run(argv: string[]): Promise<number> {
       console.error('Not logged in. Run `ccusage-cloud login --server <url> --token <token>`.');
       return 1;
     }
-    const { syncUsage, LedgerBusyError } = await import('./sync');
+    const release = tryLock(ledgerPath());
+    if (!release) {
+      console.log(BUSY);
+      return 0;
+    }
+    const { syncUsage } = await import('./sync');
     try {
-      const { uploaded, chunks, filesRead } = await syncUsage(cfg, { rescan: values.rescan ?? false });
+      const { uploaded, chunks, filesRead, rejected } = await syncUsage(cfg, { rescan: values.rescan ?? false });
       console.log(`Read ${filesRead} log file(s); uploaded ${uploaded} bucket(s) in ${chunks} request(s).`);
+      if (rejected > 0) console.log(`${rejected} file(s) were superseded by a newer sync; they'll be re-sent next time.`);
     } catch (err) {
-      if (err instanceof LedgerBusyError) {
-        console.log(BUSY);
-        return 0;
-      }
-      // A lost lock (LedgerLockLostError) is a failure too: this run stopped without saving.
       console.error(`Sync failed: ${(err as Error).message}`);
       return 1;
+    } finally {
+      release();
     }
     return 0;
   }
@@ -132,17 +137,17 @@ export async function run(argv: string[]): Promise<number> {
       console.error('Not logged in.');
       return 1;
     }
-    const { usageStatus, LedgerBusyError } = await import('./sync');
+    const release = tryLock(ledgerPath());
+    if (!release) {
+      console.log(BUSY);
+      return 0;
+    }
+    const { usageStatus } = await import('./sync');
     let s;
     try {
       s = usageStatus(cfg);
-    } catch (err) {
-      if (!(err instanceof LedgerBusyError)) {
-        console.error(`Status failed: ${(err as Error).message}`);
-        return 1;
-      }
-      console.log(BUSY);
-      return 0;
+    } finally {
+      release();
     }
     console.log(`Server:    ${cfg.serverUrl}`);
     console.log(`Last sync: ${s.lastSyncAt === null ? 'never' : new Date(s.lastSyncAt).toISOString()}`);

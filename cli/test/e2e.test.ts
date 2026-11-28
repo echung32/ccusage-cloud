@@ -50,7 +50,7 @@ describe('CLI sync end to end', () => {
     expect(await run(['sync', '--ccusage-bin', '/opt/ccusage'])).toBe(0);
   });
 
-  describe('ledger lock (R28)', () => {
+  describe('ledger lock (best effort, R30)', () => {
     const cfgDir = () => join(home, 'xdg', 'ccusage-cloud');
     const lock = () => join(cfgDir(), 'ledger.lock');
     const hold = (at: number) => {
@@ -87,19 +87,6 @@ describe('CLI sync end to end', () => {
       expect(await run(['sync'])).toBe(0);
       expect(rec.bodies).toHaveLength(1);
       expect(existsSync(lock())).toBe(false);
-    });
-
-    it('exits non-zero when the lock is lost before a save (R29)', async () => {
-      writeClaudeFile(home, 's', { hours: 1 });
-      const rec = recordingFetch();
-      vi.stubGlobal('fetch', (async (url: string | URL, init?: RequestInit) => {
-        writeFileSync(lock(), JSON.stringify({ pid: 1, at: Date.now() }));
-        return rec.fetchFn(url, init);
-      }) as typeof fetch);
-      vi.spyOn(console, 'log').mockImplementation(() => {});
-      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-      expect(await run(['sync'])).toBe(1);
-      expect(err.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/lost the ledger lock/);
     });
 
     it('removes the lock after a failed sync', async () => {

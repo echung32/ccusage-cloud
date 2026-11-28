@@ -71,6 +71,8 @@ export interface LedgerState {
    * file in every member directory was read in the same re-derive pass.
    */
   rederive: string[][];
+  /** The rev of the latest sync run (R30); every run's rev is greater. 0 before the first. */
+  lastRev: number;
 }
 
 /** Adds `dirs` as one group, merged with every existing group it overlaps. */
@@ -85,7 +87,7 @@ export function mergeRederiveGroup(groups: string[][], dirs: string[]): string[]
 }
 
 export function emptyState(): LedgerState {
-  return { redact: null, nextSeq: 0, files: {}, tombstones: {}, rederive: [] };
+  return { redact: null, nextSeq: 0, files: {}, tombstones: {}, rederive: [], lastRev: 0 };
 }
 
 export function bucketKey(b: BucketFields): string {
@@ -128,6 +130,7 @@ function isOwnedKeys(value: unknown): value is string {
  *   with a trailing 1 when pending.
  * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq].
  * - `rederive` (omitted when empty) lists the groups of directories with a pending ownership re-derive.
+ * - `lastRev` (omitted when 0) is the rev of the latest sync run.
  * - Bucket counts are CHANNELS order, then requests.
  */
 type DiskPath = 0 | [number, string];
@@ -154,6 +157,7 @@ interface DiskLedger {
   files: Record<string, DiskLive | DiskCompact>;
   tombstones: Record<string, [number, string, string, number]>;
   rederive?: string[][];
+  lastRev?: number;
 }
 
 function toDisk(state: LedgerState): DiskLedger {
@@ -200,6 +204,7 @@ function toDisk(state: LedgerState): DiskLedger {
   for (const [id, t] of Object.entries(state.tombstones)) tombstones[id] = [t.detectedAt, t.ownedKeys, t.ackedHash, t.seq];
   const disk: DiskLedger = { version: LEDGER_VERSION, redact: state.redact, nextSeq: state.nextSeq, dirs, files, tombstones };
   if (state.rederive.length > 0) disk.rederive = state.rederive.map((g) => [...g]);
+  if (state.lastRev > 0) disk.lastRev = state.lastRev;
   return disk;
 }
 
@@ -288,7 +293,8 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
 
 function fromDisk(value: unknown): LedgerState {
   if (!isObject(value) || value['version'] !== LEDGER_VERSION) invalid();
-  const { redact, nextSeq, dirs, files, tombstones, rederive = [] } = value;
+  const { redact, nextSeq, dirs, files, tombstones, rederive = [], lastRev = 0 } = value;
+  if (!isCount(lastRev)) invalid();
   if (redact !== null && typeof redact !== 'boolean') invalid();
   if (!isCount(nextSeq) || !Array.isArray(dirs) || !dirs.every((d) => typeof d === 'string')) invalid();
   if (!isObject(files) || Array.isArray(files) || !isObject(tombstones) || Array.isArray(tombstones)) invalid();
@@ -302,6 +308,7 @@ function fromDisk(value: unknown): LedgerState {
     files: {},
     tombstones: {},
     rederive: (rederive as string[][]).reduce(mergeRederiveGroup, []),
+    lastRev,
   };
   for (const [id, f] of Object.entries(files)) {
     const entry = fileFromDisk(id, f, dirs as string[]);
