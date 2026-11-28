@@ -88,9 +88,9 @@ Reads the local session logs of the four supported tools:
 | `claude` (Claude Code) | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects/**/*.jsonl`, or each directory in `CLAUDE_CONFIG_DIR` (comma-separated) |
 | `codex` (Codex CLI) | `$CODEX_HOME/sessions/**` and `$CODEX_HOME/archived_sessions/**` (default `~/.codex`), both `*.jsonl` and `*.jsonl.zst` |
 | `pi` (Pi) | `$PI_CODING_AGENT_DIR/sessions/**/*.jsonl` (default `~/.pi/agent/sessions`); `subagent-artifacts/` directories are skipped |
-| `opencode` (OpenCode) | The SQLite database in `$OPENCODE_DATA_DIR`, else an absolute `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`: `opencode.db`, or the first `opencode-*.db`. Needs a Node with `node:sqlite`; on a Node without it, OpenCode is skipped |
+| `opencode` (OpenCode) | The SQLite database in the first non-blank comma-separated entry of `$OPENCODE_DATA_DIR`, else an absolute `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`: `opencode.db`, or, when that is absent, the first `opencode-*.db` in sorted order (only that one database is read). Needs a Node with `node:sqlite`; on a Node without it, OpenCode is skipped |
 
-Each sync reads only what was appended since the last one, tracked in a local ledger at `~/.config/ccusage-cloud/ledger.json`, and uploads the hourly buckets of the files that changed. The first sync reads every log once and can take a while on a large history. Only one sync runs at a time; a second one started meanwhile prints `Skipped: another sync is running.`
+Each sync reads only what changed since the last one: new lines of a Claude or Codex log, but a changed Pi file or OpenCode session is read again whole. What was read is tracked in a local ledger at `~/.config/ccusage-cloud/ledger.json`, and uploads the hourly buckets of the files that changed. The first sync reads every log once and can take a while on a large history. Only one sync runs at a time; a second one started meanwhile prints `Skipped: another sync is running.`
 
 | Flag | Description |
 |---|---|

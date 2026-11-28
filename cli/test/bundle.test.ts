@@ -35,7 +35,7 @@ describe('standalone bundle', () => {
 
   it('loads node:sqlite only through getBuiltinModule (no static import or require)', () => {
     const src = readFileSync(bundleSrc, 'utf8');
-    expect(src).toContain('getBuiltinModule');
+    expect(src).toMatch(/getBuiltinModule\??\.?\(\s*["']node:sqlite["']/);
     expect(src).not.toMatch(/from\s*["']node:sqlite["']/);
     expect(src).not.toMatch(/require\(\s*["']node:sqlite["']\s*\)/);
     expect(src).not.toMatch(/import\s*["']node:sqlite["']/);

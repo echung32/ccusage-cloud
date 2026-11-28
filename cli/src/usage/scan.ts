@@ -366,8 +366,9 @@ function stageOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): Prepared[]
 const PI_SKIP_DIRS = ['subagent-artifacts'];
 
 /**
- * Reads new lines from every Claude, Codex and Pi log into the ledger, in first-sight order, and
- * each changed OpenCode session from OpenCode's database (one entry per session, read whole).
+ * Reads new lines from every Claude and Codex log into the ledger, in first-sight order, each
+ * changed Pi file whole, and each changed OpenCode session from OpenCode's database (one entry per
+ * session, read whole).
  * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
  *   OpenCode sessions get theirs only after every changed session was read successfully.
  * - A database that can't be found, opened or read is logged once; no OpenCode entry changes.
