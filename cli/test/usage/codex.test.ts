@@ -320,13 +320,34 @@ describe('parseCodexLine', () => {
     ).toEqual([10, 10, 3]);
   });
 
-  it('keeps at most 64 seen starts', () => {
+  it('remembers every start until a reset, so an early start replayed after 65 restarts bills 0', () => {
     const state = initialCodexState();
     const start = (index: number) => usage(10 + index, 0, 0);
-    const starts = Array.from({ length: 70 }, (_, index) => tokenCount(start(index), start(index), 1000 + index));
-    expect(billedInputs(starts, state)).toHaveLength(70);
-    expect(state.seenSequenceStarts).toHaveLength(64);
-    expect(state.seenSequenceStarts[0]).toBe(JSON.stringify([T0 + 1006, start(6)]));
+    const starts = Array.from({ length: 65 }, (_, index) => tokenCount(start(index), start(index), 1000 + index));
+    const billed = billedInputs([...starts, tokenCount(start(0), start(0), 1000)], state);
+    expect(billed).toEqual(Array.from({ length: 65 }, (_, index) => 10 + index));
+    expect(state.lastCumulativeUsage).toEqual(start(64));
+    expect(state.seenSequenceStarts).toHaveLength(65);
+    for (const seen of state.seenSequenceStarts) expect(seen).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it('a rejected zero-total snapshot keeps the replay history', () => {
+    const state = initialCodexState();
+    const U10 = usage(10, 0, 0);
+    expect(
+      billedInputs(
+        [
+          tokenCount(U10, U10, 1000),
+          tokenCount(usage(20, 0, 0), usage(30, 0, 0), 2000),
+          // Older than the baseline, so rejected as a replay rather than accepted as a reset.
+          tokenCount(usage(1, 0, 0), usage(0, 0, 0), 1500),
+          tokenCount(U10, U10, 1000),
+          tokenCount(usage(3, 0, 0), usage(33, 0, 0), 3000),
+        ],
+        state,
+      ),
+    ).toEqual([10, 20, 3]);
+    expect(state.malformedRecords).toBe(1);
   });
 
   it('skips invalid JSON', () => {
