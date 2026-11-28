@@ -1,7 +1,4 @@
 ---
-import Dashboard from '../layouts/Dashboard.astro';
-import { ByDevice } from '../components/ByDevice';
+import Redirect from '../layouts/Redirect.astro';
 ---
-<Dashboard title="Devices — ccusage-cloud">
-  <ByDevice client:only="react" />
-</Dashboard>
+<Redirect to="/?breakdown=device" />

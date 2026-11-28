@@ -1,7 +1,15 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { FilterBar } from "../FilterBar";
+import { providerLabel } from "../usage/usageProviders";
+
+describe("providerLabel", () => {
+  it("names pi and opencode", () => {
+    expect(providerLabel("pi")).toBe("Pi");
+    expect(providerLabel("opencode")).toBe("OpenCode");
+  });
+});
 
 describe("FilterBar", () => {
   it("emits a source change preserving the device", async () => {
@@ -16,6 +24,27 @@ describe("FilterBar", () => {
     );
     await userEvent.selectOptions(screen.getByLabelText("Source"), "cursor");
     expect(onChange).toHaveBeenCalledWith({ device: "d1", source: "cursor" });
+  });
+  it("offers the four reader sources in order when there is no data", () => {
+    render(<FilterBar filters={{}} sources={[]} devices={[]} onChange={() => {}} />);
+    const labels = within(screen.getByLabelText("Source"))
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+    expect(labels).toEqual(["All sources", "Claude Code", "Codex", "Pi", "OpenCode"]);
+  });
+  it("offers the reader sources, then other sources from the data and the filter", () => {
+    render(
+      <FilterBar
+        filters={{ source: "zed" }}
+        sources={["codex", "cursor"]}
+        devices={[]}
+        onChange={() => {}}
+      />,
+    );
+    const options = within(screen.getByLabelText("Source"))
+      .getAllByRole("option")
+      .map((option) => option.getAttribute("value"));
+    expect(options).toEqual(["", "claude", "codex", "pi", "opencode", "cursor", "zed"]);
   });
   it("clears filters", async () => {
     const onChange = vi.fn();

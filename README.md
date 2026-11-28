@@ -1,12 +1,13 @@
 # ccusage-cloud
 
-Aggregates per-device [ccusage](https://github.com/ryoppippi/ccusage) AI-usage stats into a private Cloudflare Worker and dashboard. **ccusage itself is never modified**; ccusage-cloud only reads its output via `ccusage <source> session --json`.
+Aggregates per-device Claude Code, Codex, Pi and OpenCode usage into a private Cloudflare Worker and dashboard. The CLI reads the tools' own local session logs, totals token usage into hourly buckets, and uploads only those totals; the Worker prices them at API list prices. No external binary is needed.
 
 Key properties:
 
 - **Private by default** — your Worker, your data; nothing goes to a shared service.
 - **Multi-device** — run `ccusage-cloud sync` on each machine; the dashboard shows combined usage.
 - **Private personal workspace** — explore your own usage, projects, sessions, and devices. No group sharing or cross-account analytics.
+- **History kept** — usage uploaded by earlier versions of the CLI stays visible. A session the new reader uploads again replaces its older copy, so nothing is counted twice.
 
 ---
 
@@ -14,8 +15,7 @@ Key properties:
 
 | Requirement | Detail |
 |---|---|
-| Node.js | ≥ 20 |
-| ccusage | Installed and on `PATH` (provides `ccusage <source> session --json`) |
+| Node.js | ≥ 22.15 (needed to read Codex's zstd-compressed `.jsonl.zst` archives; on older Node, `sync` warns and skips those files) |
 | Deployed Worker | A ccusage-cloud Worker deployed to your Cloudflare account |
 | Device token | Minted from the dashboard **Settings** page after deployment |
 
@@ -53,7 +53,7 @@ irm "https://<your-worker>/i.ps1?c=<code>" | iex
 The link is single-use and expires in ~15 minutes. It downloads the CLI from your
 own Worker, registers the machine (named after its hostname), and runs one sync.
 Re-run `node ~/.config/ccusage-cloud/cli.js sync` (or add it to cron / Task
-Scheduler) to sync again. Node ≥ 20 and `ccusage` must be on `PATH`.
+Scheduler) to sync again. Node ≥ 22.15 must be on `PATH`.
 
 The manual `login --token` flow below remains available as a fallback.
 
@@ -62,38 +62,43 @@ The manual `login --token` flow below remains available as a fallback.
 ### `login` — save credentials
 
 ```sh
-ccusage-cloud login --server <worker-url> --token <device-token> [--ccusage-bin <path>] [--redact-projects]
+ccusage-cloud login --server <worker-url> --token <device-token> [--redact-projects]
 ```
 
-Saves `serverUrl`, `token`, `ccusageBin`, and (optionally) `redactProjects: true` to `~/.config/ccusage-cloud/config.json` (mode `0600`). You only need to run this once per device.
+Saves `serverUrl`, `token`, and (optionally) `redactProjects: true` to `~/.config/ccusage-cloud/config.json` (mode `0600`). You only need to run this once per device.
 
 | Flag | Required | Description |
 |---|---|---|
 | `--server <url>` | yes | Base URL of your deployed Worker (e.g. `https://ccusage-cloud.example.workers.dev`) |
 | `--token <token>` | yes | Device token from the dashboard Settings page |
-| `--ccusage-bin <path>` | no | Path to the `ccusage` binary (default: `ccusage` from `PATH`) |
 | `--redact-projects` | no | SHA-256-hash project paths before they leave the device (persisted to config) |
 
 ---
 
-### `sync` — push sessions to the Worker
+### `sync` — push usage to the Worker
 
 ```sh
-ccusage-cloud sync [--full] [--source <name>] [--redact-projects]
+ccusage-cloud sync [--rescan] [--source claude|codex|pi|opencode] [--redact-projects]
 ```
 
-Reads sessions from all sources (or the specified source) via `ccusage <source> session --json`, diffs against incremental state at `~/.config/ccusage-cloud/state.json`, and pushes only changed sessions to the Worker.
+Reads the local session logs of the four supported tools:
+
+| Source | Logs read |
+|---|---|
+| `claude` (Claude Code) | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects/**/*.jsonl`, or each directory in `CLAUDE_CONFIG_DIR` (comma-separated) |
+| `codex` (Codex CLI) | `$CODEX_HOME/sessions/**` and `$CODEX_HOME/archived_sessions/**` (default `~/.codex`), both `*.jsonl` and `*.jsonl.zst` |
+| `pi` (Pi) | `$PI_CODING_AGENT_DIR/sessions/**/*.jsonl` (default `~/.pi/agent/sessions`); `subagent-artifacts/` directories are skipped |
+| `opencode` (OpenCode) | The SQLite database in the first non-blank comma-separated entry of `$OPENCODE_DATA_DIR`, else an absolute `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`: `opencode.db`, or, when that is absent, the first `opencode-*.db` in sorted order (only that one database is read). Needs a Node with `node:sqlite`; on a Node without it, OpenCode is skipped |
+
+Each sync reads only what changed since the last one: new lines of a Claude or Codex log, but a changed Pi file or OpenCode session is read again whole. What was read is tracked in a local ledger at `~/.config/ccusage-cloud/ledger.json`, and uploads the hourly buckets of the files that changed. The first sync reads every log once and can take a while on a large history. Only one sync runs at a time; a second one started meanwhile prints `Skipped: another sync is running.`
 
 | Flag | Description |
 |---|---|
-| `--full` | Ignore incremental state; push all sessions regardless of prior sync |
-| `--source <name>` | Limit sync to one source (e.g. `claude`, `codex`); default is all sources |
+| `--rescan` | Re-read every local log from the start and re-upload all usage, keeping the ledger (which files were seen, in what order, and which deleted files the server still holds). Already-uploaded buckets are overwritten with the same or corrected values; usage whose log files were deleted locally stays on the server untouched |
+| `--source claude\|codex\|pi\|opencode` | Read and upload only that tool's usage (also on `status`). Without it, all four are synced. Any other value (an earlier CLI accepted more) exits with an error before anything is uploaded |
 | `--redact-projects` | Override the persisted setting for this run (SHA-256 project paths) |
 
-**Default sources** (the `ALL_SOURCES` set):
-`amp`, `claude`, `codebuff`, `codex`, `copilot`, `droid`, `gemini`, `goose`, `hermes`, `kilo`, `kimi`, `openclaw`, `opencode`, `pi`, `qwen`
-
-Sources that produce no sessions or return an error are silently skipped.
+The other flags of the earlier ccusage-based CLI (`--ccusage-bin`, `--full`) are still accepted, so old enroll scripts and cron lines keep working, but they are ignored.
 
 ---
 
@@ -103,7 +108,17 @@ Sources that produce no sessions or return an error are silently skipped.
 ccusage-cloud status
 ```
 
-Prints the configured server URL, the ccusage binary in use, the last sync time, and how many sessions are pending upload. No data is sent.
+Scans the local logs (updating the ledger, sending nothing) and prints:
+
+```text
+Server:    https://ccusage.example.com
+Last sync: 2026-11-28T09:30:00.000Z
+Files:     1284
+Buckets:   20417
+Pending:   3 file(s)
+```
+
+`Files` is the number of log files tracked, `Buckets` the hourly buckets they hold, and `Pending` the files with usage not yet uploaded. `Last sync` reads `never` before the first sync.
 
 ---
 
@@ -162,25 +177,28 @@ launchctl load ~/Library/LaunchAgents/com.ccusage-cloud.sync.plist
 
 ## What data leaves your machine
 
-Every `sync` call sends only the following fields per session to your private Worker:
+Every `sync` sends only hourly usage totals to your private Worker. Each bucket covers one hour, session, model, speed and project, with these fields:
 
 | Field | Notes |
 |---|---|
-| Token counts | Input, output, cache tokens |
-| Cost | USD cost reported by ccusage |
+| Hour | The UTC hour, e.g. `2026-11-28T09` |
+| Token counts | Input, cache read, cache write (5-minute and 1-hour), output, and reasoning tokens |
+| Request count | Model calls in the bucket |
 | Model name | e.g. `claude-opus-4-5` |
-| Source name | e.g. `claude`, `codex` |
-| Session ID | Opaque identifier from ccusage |
-| Timestamp | Session start/end times |
-| `projectPath` | The working directory of the session — **see below** |
+| Speed | `standard`, `fast` or `ultrafast` (the service tier) |
+| Source name | `claude`, `codex`, `pi` or `opencode` |
+| Session ID | The tool's session identifier, plus the ids an earlier ccusage-based sync used for it, so the Worker can replace that older copy |
+| `projectPath` | The session's working directory, encoded the way Claude Code names its project folders — **see below** |
 
-**No prompt text, no response text, no file contents** ever leave the device. ccusage-cloud reads only the structured session JSON produced by `ccusage <source> session --json`.
+The CLI also sends, per log file, an opaque key, a revision number and a hash of its buckets, so the Worker can mirror each file exactly. Cost is not sent; the Worker computes it from public list prices.
+
+**No prompt text, no response text, no file contents** ever leave the device. The CLI reads only the usage metadata recorded in each log line and discards everything else.
 
 ### `projectPath` and `--redact-projects`
 
-By default `projectPath` is sent as plain text (e.g. `/home/you/myproject`).
+By default `projectPath` is sent as plain text, encoded the way Claude Code names its project folders: every character other than a letter or digit becomes `-` (so `/home/you/my_project` is sent as `-home-you-my-project`), and Codex, Pi and OpenCode sessions are encoded the same way so all tools group together.
 
-Pass `--redact-projects` on `login` to persist the setting, or on any `sync`/`status` invocation to apply it for that run. When enabled, each `projectPath` is replaced with its **SHA-256 hex digest** before it leaves the device. The digest is deterministic, so the dashboard can still group sessions by project without knowing the actual path; only you can reverse it by hashing the path locally.
+Pass `--redact-projects` on `login` to persist the setting, or on any `sync`/`status` invocation to apply it for that run. When enabled, each `projectPath` is replaced with the **SHA-256 hex digest** of that encoded path before it leaves the device. The digest is deterministic, so the dashboard can still group sessions by project without knowing the actual path; only you can reverse it by hashing the encoded path locally.
 
 The setting is stored in `~/.config/ccusage-cloud/config.json` so scheduled `sync` runs respect it without extra flags.
 

@@ -1,5 +1,6 @@
 import type { Filters } from "@/lib/types";
 import { rangeToFilters } from "@/lib/daterange";
+import { compareProviders, providerLabel } from "./usage/usageProviders";
 
 export function FilterBar({
   filters,
@@ -14,15 +15,17 @@ export function FilterBar({
 }) {
   const set = (key: keyof Filters, value: string) =>
     onChange({ ...filters, [key]: value || undefined });
+  // The reader's sources first, then any legacy source in the data or the current filter.
   const sourceOptions = [
     ...new Set([
-      "claude-code",
+      "claude",
       "codex",
-      "cursor",
+      "pi",
+      "opencode",
       ...sources,
       ...(filters.source ? [filters.source] : []),
     ]),
-  ];
+  ].sort(compareProviders);
   return (
     <div className="filter-bar">
       <label>
@@ -35,7 +38,7 @@ export function FilterBar({
           <option value="">All sources</option>
           {sourceOptions.map((s) => (
             <option key={s} value={s}>
-              {s}
+              {providerLabel(s)}
             </option>
           ))}
         </select>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getMe } from "@/lib/api";
+import { NotAuthorized } from "./AuthGuard";
 export function LoginGate() {
   const [state, setState] = useState<"checking" | "denied" | "error">(
     "checking",
@@ -8,7 +9,7 @@ export function LoginGate() {
     let current = true;
     getMe()
       .then(() => {
-        if (current) window.location.href = "/overview";
+        if (current) window.location.href = "/";
       })
       .catch((error) => {
         if (!current) return;
@@ -26,9 +27,7 @@ export function LoginGate() {
       <section className="login-story">
         <a className="brand" href="/">
           <span className="brand-mark">cc</span>
-          <span>
-            ccusage<span className="brand-sub">personal workspace</span>
-          </span>
+          ccusage
         </a>
         <h1>
           Your AI usage.
@@ -43,13 +42,7 @@ export function LoginGate() {
         <div className="login-card">
           <p className="eyebrow">WELCOME TO YOUR WORKSPACE</p>
           {state === "denied" ? (
-            <>
-              <h2>Not authorized</h2>
-              <p>
-                Your account isn't permitted to access this app. Contact the
-                owner if you think this is a mistake.
-              </p>
-            </>
+            <NotAuthorized />
           ) : state === "error" ? (
             <>
               <h2>Unable to connect</h2>

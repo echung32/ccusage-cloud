@@ -5,13 +5,18 @@ import { dirname, join } from 'node:path';
 export interface Config {
   serverUrl: string;
   token: string;
-  ccusageBin: string;
+  /** Retired with ccusage; old configs may still carry it. */
+  ccusageBin?: string;
   redactProjects?: boolean;
 }
 
-export function configPath(): string {
+export function configDir(): string {
   const base = process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
-  return join(base, 'ccusage-cloud', 'config.json');
+  return join(base, 'ccusage-cloud');
+}
+
+export function configPath(): string {
+  return join(configDir(), 'config.json');
 }
 
 export function loadConfig(path = configPath()): Config | null {

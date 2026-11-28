@@ -1,25 +1,23 @@
 import { useMemo, useState, type ReactNode } from "react";
 
+/** The page's header bar, as on Usage: the title, an optional action, and a muted line under it. */
 export function PageHeading({
-  eyebrow = "YOUR WORKSPACE",
   title,
   description,
   action,
 }: {
-  eyebrow?: string;
   title: string;
-  description: string;
+  description?: string;
   action?: ReactNode;
 }) {
   return (
-    <div className="page-heading">
-      <div>
-        <p className="eyebrow">{eyebrow}</p>
+    <>
+      <header className="page-header">
         <h1>{title}</h1>
-        <p className="page-description">{description}</p>
-      </div>
-      {action}
-    </div>
+        {action}
+      </header>
+      {description && <p className="page-description">{description}</p>}
+    </>
   );
 }
 export function Panel({
@@ -92,6 +90,8 @@ export interface Column<T> {
   key: keyof T & string;
   label: string;
   render: (row: T) => ReactNode;
+  /** Figures, right-aligned. */
+  numeric?: boolean;
 }
 export function DataTable<T>({
   rows,
@@ -156,6 +156,7 @@ export function DataTable<T>({
                 <th
                   key={c.key}
                   scope="col"
+                  className={c.numeric ? "col-num" : undefined}
                   aria-sort={
                     sort?.key === c.key
                       ? sort.descending
@@ -190,7 +191,9 @@ export function DataTable<T>({
             {items.map((row) => (
               <tr key={rowKey(row)}>
                 {columns.map((c) => (
-                  <td key={c.key}>{c.render(row)}</td>
+                  <td key={c.key} className={c.numeric ? "col-num" : undefined}>
+                    {c.render(row)}
+                  </td>
                 ))}
               </tr>
             ))}

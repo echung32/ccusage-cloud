@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
-import { rateLimit } from '../src/ratelimit';
+import { allow, rateLimit } from '../src/ratelimit';
 
 describe('rateLimit', () => {
   it('allows up to the limit then blocks', async () => {
@@ -18,5 +18,16 @@ describe('rateLimit', () => {
     const b = await rateLimit(env.RATE_LIMITS, `b-${Math.random()}`, 1, 60);
     expect(a.ok).toBe(true);
     expect(b.ok).toBe(true);
+  });
+});
+
+describe('allow (R50)', () => {
+  it('follows the binding', async () => {
+    expect(await allow({ limit: async () => ({ success: true }) }, 'k')).toBe(true);
+    expect(await allow({ limit: async () => ({ success: false }) }, 'k')).toBe(false);
+  });
+  it('fails open when the binding throws or is missing', async () => {
+    expect(await allow({ limit: async () => Promise.reject(new Error('down')) }, 'k')).toBe(true);
+    expect(await allow(undefined, 'k')).toBe(true);
   });
 });

@@ -11,7 +11,10 @@ function tmpConfig(): string {
 describe('enrollDevice', () => {
   it('redeems a code, writes config, and defaults label to hostname', async () => {
     const configPath = tmpConfig();
-    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ id: 'dev_1', token: 'cccloud_abc' }), { status: 200 }));
+    const fetchFn = vi.fn(
+      async (_url: string | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ id: 'dev_1', token: 'cccloud_abc' }), { status: 200 }),
+    );
     const res = await enrollDevice({
       serverUrl: 'https://api.example.dev',
       code: 'ec_xyz',
@@ -20,14 +23,14 @@ describe('enrollDevice', () => {
     });
     expect(res.token).toBe('cccloud_abc');
 
-    const call = fetchFn.mock.calls[0];
+    const call = fetchFn.mock.calls[0]!;
     expect(String(call[0])).toBe('https://api.example.dev/api/enroll');
     const sentBody = JSON.parse((call[1] as RequestInit).body as string);
     expect(sentBody.code).toBe('ec_xyz');
     expect(sentBody.label).toBe(hostname());
 
     const cfg = JSON.parse(readFileSync(configPath, 'utf8'));
-    expect(cfg).toMatchObject({ serverUrl: 'https://api.example.dev', token: 'cccloud_abc', ccusageBin: 'ccusage', redactProjects: false });
+    expect(cfg).toEqual({ serverUrl: 'https://api.example.dev', token: 'cccloud_abc', redactProjects: false });
   });
 
   it('throws a clear message when the code is expired/used (410)', async () => {

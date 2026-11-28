@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { getMe, getSessions } from "@/lib/api";
 import { readFiltersFromUrl, writeFiltersToUrl } from "@/lib/filters";
 import type { Filters, Me, SessionItem } from "@/lib/types";
-import { fmtInt, fmtUsd, fmtTime } from "@/lib/format";
+import { fmtTime } from "@/lib/format";
+import { formatTokens, formatUsd } from "@/lib/usageFormat";
 import { AppShell } from "./AppShell";
 import { FilterBar } from "./FilterBar";
-import { PageHeading, Panel, DataTable, LoadingState, ErrorState } from "./ui";
+import { PageHeading, DataTable, LoadingState, ErrorState } from "./ui";
+import { ProviderGlyph, providerLabel } from "./usage/usageProviders";
 
 export function SessionsTable() {
   const [filters, setFilters] = useState<Filters>(readFiltersFromUrl);
@@ -78,36 +80,31 @@ export function SessionsTable() {
   }
   return (
     <AppShell active="/sessions">
-      <PageHeading
-        title="Your activity, in detail."
-        description="Explore individual sessions, find projects, and follow your recent work."
-      />
-      <div className="stack">
-        <Panel className="filter-panel">
-          <FilterBar
-            filters={filters}
-            onChange={(next) => {
-              generation.current++;
-              writeFiltersToUrl(next);
-              setFilters(next);
-            }}
-            sources={[...new Set(rows.map((r) => r.source))]}
-            devices={
-              me?.devices
-                .filter((d) => !d.revokedAt)
-                .map((d) => ({ id: d.id, label: d.label })) ?? []
-            }
-          />
-        </Panel>
+      <div className="page">
+        <PageHeading
+          title="Sessions"
+          description="Individual sessions across your devices. Search and sort what's loaded, or load more for older activity."
+        />
+        <FilterBar
+          filters={filters}
+          onChange={(next) => {
+            generation.current++;
+            writeFiltersToUrl(next);
+            setFilters(next);
+          }}
+          sources={[...new Set(rows.map((r) => r.source))]}
+          devices={
+            me?.devices
+              .filter((d) => !d.revokedAt)
+              .map((d) => ({ id: d.id, label: d.label })) ?? []
+          }
+        />
         {error ? (
           <ErrorState message={error} retry={() => setRevision((n) => n + 1)} />
         ) : loading ? (
           <LoadingState />
         ) : (
-          <Panel
-            title="Sessions"
-            description="Search and sort loaded sessions. Load more to explore older activity."
-          >
+          <section className="page-section" aria-label="Sessions">
             <DataTable
               rows={rows}
               rowKey={(s) =>
@@ -116,6 +113,7 @@ export function SessionsTable() {
                   s.sessionId,
                   s.deviceId,
                   s.projectPath,
+                  s.legacy,
                 ])
               }
               searchLabel="Find sessions"
@@ -125,33 +123,54 @@ export function SessionsTable() {
                 {
                   key: "source",
                   label: "Source",
-                  render: (s) => <span className="tag">{s.source}</span>,
+                  render: (s) => (
+                    <span className="session-source">
+                      <ProviderGlyph source={s.source} size={14} />
+                      {providerLabel(s.source)}
+                    </span>
+                  ),
                 },
                 {
                   key: "sessionId",
                   label: "Session",
-                  render: (s) => <span className="mono">{s.sessionId}</span>,
+                  render: (s) => (
+                    <span className="session-id">
+                      <span className="mono">{s.sessionId}</span>
+                      {s.legacy && (
+                        <span
+                          className="tag"
+                          title="Synced by an earlier, ccusage-based version"
+                        >
+                          legacy
+                        </span>
+                      )}
+                    </span>
+                  ),
                 },
                 {
                   key: "lastActivity",
                   label: "Last activity",
-                  render: (s) => fmtTime(s.lastActivity),
+                  render: (s) => (
+                    <span className="session-time">{fmtTime(s.lastActivity)}</span>
+                  ),
                 },
                 {
-                  key: "totalTokens",
+                  key: "tokens",
                   label: "Tokens",
-                  render: (s) => fmtInt(s.totalTokens),
+                  numeric: true,
+                  render: (s) => formatTokens(s.tokens),
                 },
                 {
-                  key: "totalCost",
+                  key: "costUsd",
                   label: "Cost",
-                  render: (s) => fmtUsd(s.totalCost),
+                  numeric: true,
+                  render: (s) => formatUsd(s.costUsd),
                 },
                 {
                   key: "projectPath",
                   label: "Project",
                   render: (s) => (
-                    <span className="mono">{s.projectPath ?? "(unknown)"}</span>
+                    <span className="mono">{s.projectPath || "(unknown)"}</span>
                   ),
                 },
               ]}
@@ -159,15 +178,14 @@ export function SessionsTable() {
             {moreError && <ErrorState message={moreError} />}
             {cursor && (
               <button
-                className="button"
-                style={{ marginTop: 20 }}
+                className="button page-more"
                 disabled={moreLoading}
                 onClick={loadMore}
               >
                 {moreLoading ? "Loading…" : "Load more"}
               </button>
             )}
-          </Panel>
+          </section>
         )}
       </div>
     </AppShell>
