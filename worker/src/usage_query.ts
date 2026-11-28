@@ -273,9 +273,11 @@ export async function usageQuery(db: D1Database, rates: RateTable, userId: strin
     prepare(db, (b) => breakdown(b, userId, q, thresholds, 'h.project_path', 'project_path')),
     // 2. By device.
     prepare(db, (b) => breakdown(b, userId, q, thresholds, 'h.device_id', 'device_id')),
-    // 3. Sessions: distinct new identities plus distinct unsuperseded legacy ones, each input
-    //    deduplicated on its own and then added (a superseded legacy session is already excluded),
-    //    overall and per source, device and project.
+    // 3. Sessions: distinct new identities plus unsuperseded legacy rows, each input deduplicated
+    //    on its own and then added (a superseded legacy session is already excluded), overall and
+    //    per source, device and project. A legacy row is keyed by its project too (ccusage kept
+    //    one row per worktree), so legacy project siblings count separately, as /api/sessions
+    //    lists them.
     prepare(db, (b) => {
       const where = legacyWhere(b, userId, q);
       return `WITH nw AS (
@@ -285,7 +287,7 @@ export async function usageQuery(db: D1Database, rates: RateTable, userId: strin
         sess AS (
           SELECT DISTINCT device_id, source, session_id FROM nw
           UNION ALL
-          SELECT DISTINCT device_id, source, session_id FROM lg
+          SELECT device_id, source, session_id FROM lg
         ),
         proj AS (SELECT * FROM nw UNION ALL SELECT * FROM lg)
         SELECT 'total' AS kind, '' AS key, COUNT(*) AS n FROM sess

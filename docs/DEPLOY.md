@@ -260,23 +260,39 @@ uploading, send one upload at a higher revision with a matching legacy session
 to production, from a throwaway device so its rows are easy to find and remove.
 
 1. In **Settings → Devices**, create a device named `smoke-test` and copy its
-   token.
-
-2. Post a legacy session through the old endpoint, then revision 1 of a file
-   with no legacy ids, then revision 2 of the same file naming that session:
+   token. Then capture that device's immutable `id` by the token's SHA-256.
+   `devices.token_sha256` is unique, so this matches only the device just
+   created. Labels are not unique; never select a device by its label.
 
    ```sh
-   SERVER=https://ccusage.ethanchung.dev
    TOKEN=<smoke-test token>
-   post() { curl -fsS "$SERVER$1" -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$2"; echo; }
-   # bucket <hour> <legacy ids>; each revision uses another hour, so a revision-1 row that
-   # survives shows up instead of being overwritten in place.
-   bucket() { echo '{"hour":"2026-01-01T0'"$1"'","sessionId":"smoke-0000","model":"claude-sonnet-4-5","speed":"standard","projectPath":"","input":1,"cacheRead":0,"cacheWrite5m":0,"cacheWrite1h":0,"output":0,"reasoning":0,"requests":1,"legacyIds":['"$2"']}'; }
-   file() { echo '{"files":[{"fileKey":"00000000000000aa","source":"claude","rev":'"$1"',"hash":"smoke'"$1"'","seg":0,"segs":1,"buckets":['"$2"']}]}'; }
+   HASH=$(printf %s "$TOKEN" | shasum -a 256 | cut -d' ' -f1)
+   wrangler d1 execute ccusage-cloud --remote \
+     --command "SELECT id, user_id, label, created_at FROM devices WHERE token_sha256 = '$HASH'"
+   DEVICE=<the id printed above>
+   ```
 
-   post /ingest '{"sessions":[{"source":"claude","sessionId":"smoke-0000","inputTokens":1,"outputTokens":0,"cacheCreationTokens":0,"cacheReadTokens":0,"totalTokens":1,"totalCost":0,"lastActivity":"2026-01-01T00:30:00.000Z"}]}'
-   post /ingest/usage "$(file 1 "$(bucket 0 '')")"
-   post /ingest/usage "$(file 2 "$(bucket 1 '"smoke-0000"')")"
+   Check that exactly one row came back, labelled `smoke-test` and created a
+   moment ago. Every query below selects by `DEVICE` alone.
+
+2. Post a legacy session through the old endpoint, then revision 1 of a file
+   with no legacy ids, then revision 2 of the same file naming that session.
+   The subshell runs under `set -e`, so it stops at the first failed request:
+
+   ```sh
+   (
+     set -e
+     SERVER=https://ccusage.ethanchung.dev
+     post() { curl -fsS "$SERVER$1" -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$2" && echo; }
+     # bucket <hour> <legacy ids>; each revision uses another hour, so a revision-1 row that
+     # survives shows up instead of being overwritten in place.
+     bucket() { echo '{"hour":"2026-01-01T0'"$1"'","sessionId":"smoke-0000","model":"claude-sonnet-4-5","speed":"standard","projectPath":"","input":1,"cacheRead":0,"cacheWrite5m":0,"cacheWrite1h":0,"output":0,"reasoning":0,"requests":1,"legacyIds":['"$2"']}'; }
+     file() { echo '{"files":[{"fileKey":"00000000000000aa","source":"claude","rev":'"$1"',"hash":"smoke'"$1"'","seg":0,"segs":1,"buckets":['"$2"']}]}'; }
+
+     post /ingest '{"sessions":[{"source":"claude","sessionId":"smoke-0000","inputTokens":1,"outputTokens":0,"cacheCreationTokens":0,"cacheReadTokens":0,"totalTokens":1,"totalCost":0,"lastActivity":"2026-01-01T00:30:00.000Z"}]}'
+     post /ingest/usage "$(file 1 "$(bucket 0 '')")"
+     post /ingest/usage "$(file 2 "$(bucket 1 '"smoke-0000"')")"
+   )
    ```
 
    Both `/ingest/usage` calls must answer
@@ -286,9 +302,9 @@ to production, from a throwaway device so its rows are easy to find and remove.
 
    ```sh
    wrangler d1 execute ccusage-cloud --remote --command "
-     SELECT 'hourly' AS what, rev AS value FROM usage_hourly WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test')
-     UNION ALL SELECT 'segment', rev FROM usage_file_segments WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test')
-     UNION ALL SELECT 'superseded', superseded_at IS NOT NULL FROM sessions WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test')"
+     SELECT 'hourly' AS what, rev AS value FROM usage_hourly WHERE device_id = '$DEVICE'
+     UNION ALL SELECT 'segment', rev FROM usage_file_segments WHERE device_id = '$DEVICE'
+     UNION ALL SELECT 'superseded', superseded_at IS NOT NULL FROM sessions WHERE device_id = '$DEVICE'"
    ```
 
    Expect exactly three rows, `hourly 2`, `segment 2` and `superseded 1`: the
@@ -297,14 +313,16 @@ to production, from a throwaway device so its rows are easy to find and remove.
    investigate before devices update.
 
 4. Clean up. Revoke the device in **Settings → Devices**, then remove its test
-   rows (only the smoke-test device's):
+   rows. First confirm that `DEVICE` still holds the id captured in step 1;
+   the deletes touch only that device's rows:
 
    ```sh
+   echo "$DEVICE"
    wrangler d1 execute ccusage-cloud --remote --command "
-     DELETE FROM usage_hourly WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test');
-     DELETE FROM usage_file_segments WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test');
-     DELETE FROM usage_files WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test');
-     DELETE FROM sessions WHERE device_id = (SELECT id FROM devices WHERE label = 'smoke-test');"
+     DELETE FROM usage_hourly WHERE device_id = '$DEVICE';
+     DELETE FROM usage_file_segments WHERE device_id = '$DEVICE';
+     DELETE FROM usage_files WHERE device_id = '$DEVICE';
+     DELETE FROM sessions WHERE device_id = '$DEVICE';"
    ```
 
 ### 5. Let devices update

@@ -33,45 +33,62 @@ export interface SessionsPage {
   nextCursor: string | null;
 }
 
+/**
+ * A page boundary: the last row's keys. `legacy` is the final tiebreaker between a new and a
+ * legacy row with the same five keys; cursors issued before it existed have five elements and
+ * decode with `legacy` undefined.
+ */
+export interface Cursor {
+  lastActivity: string;
+  source: string;
+  sessionId: string;
+  deviceId: string;
+  projectPath: string;
+  legacy?: boolean;
+}
+
 export function encodeCursor(row: {
   lastActivity: string | null;
   source: string;
   sessionId: string;
   deviceId: string;
   projectPath: string | null;
+  legacy?: boolean;
 }): string {
-  const payload = JSON.stringify([
+  const fields: unknown[] = [
     row.lastActivity ?? "",
     row.source,
     row.sessionId,
     row.deviceId,
     row.projectPath ?? "",
-  ]);
+  ];
+  if (row.legacy !== undefined) fields.push(row.legacy ? 1 : 0);
+  // btoa takes Latin-1 only, so every non-ASCII character goes in as a JSON \uXXXX escape
+  // (per UTF-16 unit, which JSON.parse rejoins); the decoder is unchanged.
+  const payload = JSON.stringify(fields).replace(
+    /[\u0080-￿]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
   return btoa(payload);
 }
 
-export function decodeCursor(
-  cursor: string,
-): {
-  lastActivity: string;
-  source: string;
-  sessionId: string;
-  deviceId: string;
-  projectPath: string;
-} | null {
+export function decodeCursor(cursor: string): Cursor | null {
   try {
     const arr = JSON.parse(atob(cursor)) as unknown;
-    if (!Array.isArray(arr) || arr.length !== 5) return null;
-    const [lastActivity, source, sessionId, deviceId, projectPath] = arr;
+    if (!Array.isArray(arr) || (arr.length !== 5 && arr.length !== 6)) return null;
+    const [lastActivity, source, sessionId, deviceId, projectPath, legacy] = arr;
     if (
       typeof lastActivity !== "string" ||
       typeof source !== "string" ||
       typeof sessionId !== "string" ||
       typeof deviceId !== "string" ||
-      typeof projectPath !== "string"
+      typeof projectPath !== "string" ||
+      (arr.length === 6 && legacy !== 0 && legacy !== 1)
     )
       return null;
-    return { lastActivity, source, sessionId, deviceId, projectPath };
+    const c: Cursor = { lastActivity, source, sessionId, deviceId, projectPath };
+    if (arr.length === 6) c.legacy = legacy === 1;
+    return c;
   } catch {
     return null;
   }
@@ -94,17 +111,30 @@ function parseModels(json: string | null): string[] {
   }
 }
 
+/**
+ * A timestamp as the sort key: UTC `YYYY-MM-DDTHH:MM:SS.sssZ`, or '' when absent or unparseable.
+ * Applied to legacy `last_activity` and to the cursor's timestamp alike, so a cursor issued before
+ * the union (holding a raw `…Z` or `…+09:00` value) continues at the same instant.
+ */
+const sortKey = (expr: string) => `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ${expr}), '')`;
+
 /** The keyset condition: the row sorts strictly after the cursor (all keys descending). */
 function afterCursor(b: Binds, cursor: string | null): string {
   const c = cursor === null ? null : decodeCursor(cursor);
   if (c === null) return "1";
-  const at = b.add(c.lastActivity);
+  const at = sortKey(b.add(c.lastActivity));
   const src = b.add(c.source);
   const id = b.add(c.sessionId);
   const dev = b.add(c.deviceId);
   const proj = b.add(c.projectPath);
+  // A five-key cursor predates the legacy tiebreaker and keeps its old meaning: past every row
+  // with those five keys.
+  const last =
+    c.legacy === undefined
+      ? `project_path < ${proj}`
+      : `(project_path < ${proj} OR (project_path = ${proj} AND is_legacy < ${b.add(c.legacy ? 1 : 0)}))`;
   return `(sort_at < ${at} OR (sort_at = ${at} AND (source < ${src} OR (source = ${src} AND (session_id < ${id}
-    OR (session_id = ${id} AND (device_id < ${dev} OR (device_id = ${dev} AND project_path < ${proj}))))))))`;
+    OR (session_id = ${id} AND (device_id < ${dev} OR (device_id = ${dev} AND ${last}))))))))`;
 }
 
 interface PageRow extends GroupRow {
@@ -127,7 +157,8 @@ interface PageRow extends GroupRow {
  * counts (spec §6). New sessions are the current-rev `usage_hourly` rows in range grouped by
  * (device, source, session id) across files and projects, priced per (model, speed, tier) group;
  * legacy sessions are the unsuperseded `sessions` rows, with tokens and cost from their usable
- * breakdowns. Both sort by `lastActivity` as an instant, so the keyset cursor spans the union.
+ * breakdowns. Both sort by `lastActivity` as an instant, so the keyset cursor spans the union; the
+ * row kind breaks a tie between a new and a legacy row that share every other key.
  *
  * One statement: the page rows, then the priceable groups of the page's new sessions.
  */
@@ -169,7 +200,7 @@ export async function sessionsPage(
         GROUP BY r.device_id, r.source, r.session_id, np.project_path
         UNION ALL
         SELECT s.device_id, s.source, s.session_id, s.project_path, s.first_activity, s.last_activity,
-               COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', s.last_activity), ''), s.models_used, 1, l.tokens, l.cost
+               ${sortKey('s.last_activity')}, s.models_used, 1, l.tokens, l.cost
         FROM (
           SELECT device_id, source, session_id, project_path,
                  SUM(input + cache_read + cache_write + output) AS tokens, SUM(cost) AS cost
@@ -180,7 +211,7 @@ export async function sessionsPage(
       ),
       page AS (
         SELECT * FROM sess WHERE ${afterCursor(b, cursor)}
-        ORDER BY sort_at DESC, source DESC, session_id DESC, device_id DESC, project_path DESC
+        ORDER BY sort_at DESC, source DESC, session_id DESC, device_id DESC, project_path DESC, is_legacy DESC
         LIMIT ${b.add(limit + 1)}
       )
       SELECT 'page' AS kind, device_id AS deviceId, source, session_id AS sessionId, project_path AS projectPath,
@@ -194,7 +225,7 @@ export async function sessionsPage(
       FROM nr h
       JOIN page p ON p.is_legacy = 0 AND p.device_id = h.device_id AND p.source = h.source AND p.session_id = h.session_id
       GROUP BY h.device_id, h.source, h.session_id, h.model, h.speed, h.tier
-      ORDER BY kind DESC, sortAt DESC, source DESC, sessionId DESC, deviceId DESC, projectPath DESC`;
+      ORDER BY kind DESC, sortAt DESC, source DESC, sessionId DESC, deviceId DESC, projectPath DESC, legacy DESC`;
   });
   const rows = (await statement.all<PageRow>()).results;
 
@@ -238,6 +269,7 @@ export async function sessionsPage(
           sessionId: last.sessionId,
           deviceId: last.deviceId,
           projectPath: last.projectPath,
+          legacy: last.legacy === 1,
         })
       : null;
   return { sessions, nextCursor };

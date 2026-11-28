@@ -235,13 +235,13 @@ describe('usageQuery: legacy', () => {
     expect(r.devices[0]!.sessions).toBe(2);
   });
 
-  it('counts a legacy session once across its project rows', async () => {
+  it('counts each project row of a legacy session, as /api/sessions lists them', async () => {
     const { userId, deviceId } = await owner();
     await seedSession(env, { userId, deviceId, sessionId: 'W', projectPath: '/work/main' });
     await seedSession(env, { userId, deviceId, sessionId: 'W', projectPath: '/work/feat' });
     const r = await usageQuery(env.DB, rates, userId, q());
-    expect(r.totals.sessions).toBe(1);
-    expect(r.providers[0]!.sessions).toBe(1);
+    expect(r.totals.sessions).toBe(2);
+    expect(r.providers[0]!.sessions).toBe(2);
     expect(r.projects.map((p) => p.sessions)).toEqual([1, 1]);
   });
 

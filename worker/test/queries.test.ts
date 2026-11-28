@@ -112,6 +112,9 @@ describe('sessionsPage: new and legacy', () => {
       ],
     });
     await seedSession(env, { userId, deviceId, sessionId: 'Lx', totalCost: 0.25, modelBreakdowns: 'not json' });
+    // Two legacy rows of one session id on one device, under two worktrees: listed and counted apart.
+    await seedSession(env, { userId, deviceId, sessionId: 'W', totalCost: 0.5, projectPath: '/w/main' });
+    await seedSession(env, { userId, deviceId, sessionId: 'W', totalCost: 0.75, projectPath: '/w/feat' });
 
     const page = await sessionsPage(env.DB, rates, userId, f(), null, 50);
     const usage = await usageQuery(env.DB, rates, userId, { ...f(), resolution: 'day', tzOffset: 0 });
@@ -119,6 +122,34 @@ describe('sessionsPage: new and legacy', () => {
     expect(page.sessions.reduce((a, s) => a + s.tokens, 0)).toBe(usage.totals.processed);
     expect(page.sessions.reduce((a, s) => a + s.costUsd, 0)).toBeCloseTo(usage.totals.costUsd, 9);
     expect(page.sessions.find((s) => s.sessionId === 'L')).toMatchObject({ legacy: true, tokens: 20, costUsd: 2 });
+    expect(page.sessions.filter((s) => s.sessionId === 'W').map((s) => s.projectPath).sort()).toEqual(['/w/feat', '/w/main']);
+    expect(usage.totals.sessions).toBe(6);
+    const sum = (key: 'source' | 'deviceId', value: string) =>
+      page.sessions.filter((s) => s[key] === value).length;
+    expect(usage.providers.find((p) => p.source === 'claude')!.sessions).toBe(sum('source', 'claude'));
+    expect(usage.devices.find((d) => d.deviceId === deviceId)!.sessions).toBe(sum('deviceId', deviceId));
+  });
+
+  it('pages through a new and a legacy row that share every other key', async () => {
+    const { userId, deviceId } = await owner();
+    await bucket(userId, deviceId, { sessionId: 'T', hour: '2026-09-10T10', projectPath: '/w/app', output: 1 });
+    await seedSession(env, { userId, deviceId, sessionId: 'T', projectPath: '/w/app', lastActivity: '2026-09-10T10:59:59.000Z' });
+    const pages = await allPages(userId, 1);
+    expect(pages).toHaveLength(2);
+    expect(pages.flat().map((s) => s.legacy).sort()).toEqual([false, true]);
+  });
+
+  it('pages through non-ASCII project paths', async () => {
+    const { userId, deviceId } = await owner();
+    await bucket(userId, deviceId, { sessionId: 'u1', hour: '2026-09-10T10', projectPath: '/東京', output: 1 });
+    await seedSession(env, { userId, deviceId, sessionId: 'u2', projectPath: '/café/😀', lastActivity: '2026-09-10T09:00:00.000Z' });
+    await seedSession(env, { userId, deviceId, sessionId: 'u3', projectPath: '/plain', lastActivity: '2026-09-10T08:00:00.000Z' });
+    const pages = await allPages(userId, 1);
+    expect(pages.map((p) => p.map((s) => [s.sessionId, s.projectPath]))).toEqual([
+      [['u1', '/東京']],
+      [['u2', '/café/😀']],
+      [['u3', '/plain']],
+    ]);
   });
 
   it('paginates the union without duplicates or gaps (3 pages of 2)', async () => {
@@ -201,6 +232,23 @@ describe('sessionsPage: legacy only', () => {
     const cursor = btoa(JSON.stringify(['2026-06-12T10:00:00.000Z', 'claude', 'p2', deviceId, '/work/app']));
     const page = await sessionsPage(env.DB, rates, userId, f(), cursor, 50);
     expect(page.sessions.map((s) => s.sessionId)).toEqual(['p1', 'p0']);
+  });
+
+  it('continues an old cursor at the same instant whatever its timestamp form', async () => {
+    const { userId, deviceId } = await owner();
+    await seedSession(env, { userId, deviceId, sessionId: 'q0', lastActivity: '2026-06-10T10:00:00.000Z' });
+    await seedSession(env, { userId, deviceId, sessionId: 'q1', lastActivity: '2026-06-11T10:00:00Z' });
+    // 2026-06-12T10:00Z, stored with an offset.
+    await seedSession(env, { userId, deviceId, sessionId: 'q2', lastActivity: '2026-06-12T19:00:00+09:00' });
+    await seedSession(env, { userId, deviceId, sessionId: 'q3', lastActivity: '2026-06-13T10:00:00Z' });
+    const after = async (raw: string, id: string) => {
+      const cursor = btoa(JSON.stringify([raw, 'claude', id, deviceId, '/work/app']));
+      return (await sessionsPage(env.DB, rates, userId, f(), cursor, 50)).sessions.map((s) => s.sessionId);
+    };
+    // Raw stored values, as pre-union cursors carry them.
+    expect(await after('2026-06-13T10:00:00Z', 'q3')).toEqual(['q2', 'q1', 'q0']);
+    expect(await after('2026-06-12T19:00:00+09:00', 'q2')).toEqual(['q1', 'q0']);
+    expect(await after('2026-06-11T10:00:00Z', 'q1')).toEqual(['q0']);
   });
 
   it('lists null last_activity rows last', async () => {
