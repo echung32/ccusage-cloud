@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,6 +68,25 @@ describe('project', () => {
 });
 
 describe('Ledger', () => {
+  it('keeps Claude key hashes unchanged and gives Pi keys their own hash domain', () => {
+    const l = new Ledger();
+    const key = 'pi:resp_1:1';
+    put(l, 'C', [rec({ dedupeKey: key, tokens: { output: 7 } })]);
+    put(l, 'P', [rec({ source: 'pi', dedupeKey: key, tokens: { output: 10 } })], 'pi');
+    // The hash a Claude ledger saved before Pi existed: the first 8 bytes of sha256(key).
+    const claudeHash = createHash('sha256').update(key).digest().subarray(0, 8).toString('base64');
+    expect(l.file('C')!.ownedKeys).toBe(claudeHash);
+    expect(l.file('P')!.ownedKeys).not.toBe(claudeHash);
+    expect(sum(l)).toBe(17);
+    expect(l.ownsKey('C', key)).toBe(true);
+    expect(l.ownsKey('P', key, 'pi')).toBe(true);
+    // A Pi file seen first is not out of order against a later Claude file holding the same string.
+    const l2 = new Ledger();
+    put(l2, 'P', [], 'pi');
+    put(l2, 'C', [rec({ dedupeKey: key })]);
+    expect(l2.laterOwners('P', [rec({ source: 'pi', dedupeKey: key })])).toEqual([]);
+  });
+
   it('hourOf, bucketKey and fileKeyOf', () => {
     expect(hourOf(Date.parse('2026-07-24T10:59:59.999Z'))).toBe('2026-07-24T10');
     const b = { source: 'claude', hour: 'h', sessionId: 's', model: 'm', speed: 'fast', projectPath: 'p' } as const;

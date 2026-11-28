@@ -80,6 +80,36 @@ describe('listLogFiles', () => {
       expect(failed).toEqual([locked]);
     },
   );
+
+  it('does not descend into a skipped directory name, at any depth', () => {
+    mkdirSync(join(dir, 's', 'subagent-artifacts', 'deep'), { recursive: true });
+    mkdirSync(join(dir, 'subagent-artifacts'));
+    writeFileSync(join(dir, 's', 'keep.jsonl'), '');
+    writeFileSync(join(dir, 's', 'subagent-artifacts', 'a.jsonl'), '');
+    writeFileSync(join(dir, 's', 'subagent-artifacts', 'deep', 'b.jsonl'), '');
+    writeFileSync(join(dir, 'subagent-artifacts', 'c.jsonl'), '');
+    expect(listLogFiles([dir], ['.jsonl'], [], ['subagent-artifacts'])).toEqual([join(dir, 's', 'keep.jsonl')]);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'an unreadable skipped directory is not reported as failed; an unreadable kept one still is',
+    () => {
+      const skipped = join(dir, 's', 'subagent-artifacts');
+      const kept = join(dir, 'other');
+      mkdirSync(skipped, { recursive: true });
+      mkdirSync(kept);
+      const failed: string[] = [];
+      chmodSync(skipped, 0o000);
+      chmodSync(kept, 0o000);
+      try {
+        expect(listLogFiles([dir], ['.jsonl'], failed, ['subagent-artifacts'])).toEqual([]);
+      } finally {
+        chmodSync(skipped, 0o755);
+        chmodSync(kept, 0o755);
+      }
+      expect(failed).toEqual([kept]);
+    },
+  );
 });
 
 describe('codexRolloutId', () => {

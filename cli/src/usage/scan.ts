@@ -213,7 +213,7 @@ function prepare(ledger: Ledger, target: Target, pass: Pass, forceFull: boolean)
   if (
     source === 'claude' &&
     read.kind === 'append' &&
-    records.some((r) => r.dedupeKey !== null && ledger.ownsKey(fileId, r.dedupeKey))
+    records.some((r) => r.dedupeKey !== null && ledger.ownsKey(fileId, r.dedupeKey, r.source))
   ) {
     read = readLines(path, null, begin, { zstd });
     if (read.kind === 'skipped') {
@@ -294,10 +294,8 @@ function rederive(ledger: Ledger, targets: Target[], listFailed: string[], pass:
   ledger.settleRederive(complete);
 }
 
-/** Pi's `subagent-artifacts/` directories are not read (a non-goal of the spec). */
-function isPiSubagentArtifact(path: string): boolean {
-  return path.split(/[\\/]/).includes('subagent-artifacts');
-}
+/** Pi's `subagent-artifacts/` directories are never entered (a non-goal of the spec). */
+const PI_SKIP_DIRS = ['subagent-artifacts'];
 
 /**
  * Reads new lines from every Claude, Codex and Pi log into the ledger, in first-sight order.
@@ -331,9 +329,9 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
       ? codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null)
       : []),
     ...(sources.has('pi')
-      ? listLogFiles(piRoots(opts.env, opts.home), ['.jsonl'], listFailed)
-          .filter((path) => !isPiSubagentArtifact(path))
-          .map((path): Target => ({ source: 'pi', fileId: path, path }))
+      ? listLogFiles(piRoots(opts.env, opts.home), ['.jsonl'], listFailed, PI_SKIP_DIRS).map(
+          (path): Target => ({ source: 'pi', fileId: path, path }),
+        )
       : []),
   ];
   for (const t of [...targets].sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {

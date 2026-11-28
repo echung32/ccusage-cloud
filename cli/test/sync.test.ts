@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -717,6 +717,35 @@ describe('syncUsage', () => {
       expect(rec.server.totalTokens()).toBe(3 + 10 + 3 + 2); // one input token per reply counted
       expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
     });
+
+    it.each(['claude', 'pi'] as const)(
+      'a Claude reply and a Pi reply with byte-identical keys both count (%s seen first)',
+      async (early) => {
+        // Claude's key is `${message.id}:${requestId}`, here exactly Pi's `pi:${responseId}:${ts}`.
+        const writeClaude = () => {
+          const dir = join(home, '.claude', 'projects', '-Users-x-repo');
+          mkdirSync(dir, { recursive: true });
+          const line = JSON.stringify({
+            type: 'assistant',
+            timestamp: new Date(T).toISOString(),
+            sessionId: 'sess-1',
+            cwd: '/Users/x/repo',
+            requestId: String(T),
+            message: { id: 'pi:resp_1', model: 'claude-x', usage: { input_tokens: 1, output_tokens: 7 } },
+          });
+          writeFileSync(join(dir, 'a.jsonl'), `${line}\n`);
+        };
+        const writePi = () => writePiFile(home, 'z', { replies: [reply('resp_1', T, 10)] });
+        const rec = recordingFetch();
+        (early === 'claude' ? writeClaude : writePi)();
+        await syncUsage(cfg, opts(rec.fetchFn));
+        (early === 'claude' ? writePi : writeClaude)();
+        await syncUsage(cfg, opts(rec.fetchFn));
+        expect(rec.server.totalTokens()).toBe(1 + 7 + 1 + 10);
+        expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+        expect(rec.server.totalTokens()).toBe(1 + 7 + 1 + 10);
+      },
+    );
 
     it('uploads a Pi bucket with the session uuid as its legacy id', async () => {
       const uuid = '01a11b54-501b-7667-a4f2-7c59ee5b6f82';

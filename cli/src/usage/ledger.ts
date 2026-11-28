@@ -82,8 +82,14 @@ export function hashUploaded(buckets: UsageBucket[]): string {
   return hashBuckets(set);
 }
 
-function hashKey(dedupeKey: string): string {
-  return createHash('sha256').update(dedupeKey).digest().subarray(0, HASH_BYTES).toString('hex');
+/**
+ * The ownership hash of a deduped source's key. Each source hashes in its own domain, so equal
+ * strings from two sources never collide. Claude's input is the bare key, as in ledgers saved
+ * before other sources were deduped; any other source's is prefixed with its name and a NUL.
+ */
+function hashKey(source: Source, dedupeKey: string): string {
+  const input = source === 'claude' ? dedupeKey : `${source}\0${dedupeKey}`;
+  return createHash('sha256').update(input).digest().subarray(0, HASH_BYTES).toString('hex');
 }
 
 function hashesOf(ownedKeys: string): string[] {
@@ -157,9 +163,9 @@ export class Ledger {
     return this.state.files[fileId]?.seq ?? Number.POSITIVE_INFINITY;
   }
 
-  /** Whether `fileId` already owns this dedupe key from an earlier read. */
-  ownsKey(fileId: string, dedupeKey: string): boolean {
-    return this.owners.get(hashKey(dedupeKey)) === fileId;
+  /** Whether `fileId` already owns this dedupe key of `source` from an earlier read. */
+  ownsKey(fileId: string, dedupeKey: string, source: Source = 'claude'): boolean {
+    return this.owners.get(hashKey(source, dedupeKey)) === fileId;
   }
 
   /**
@@ -209,7 +215,7 @@ export class Ledger {
     const out = new Set<string>();
     for (const r of records) {
       if (!DEDUPED_SOURCES.has(r.source) || r.dedupeKey === null) continue;
-      const owner = this.owners.get(hashKey(r.dedupeKey));
+      const owner = this.owners.get(hashKey(r.source, r.dedupeKey));
       if (owner === undefined || owner === fileId) continue;
       const live = this.state.files[owner];
       if (live !== undefined && live.seq > seq) out.add(owner);
@@ -527,7 +533,7 @@ export class Ledger {
         toCredit.push(record);
         continue;
       }
-      const hash = hashKey(record.dedupeKey);
+      const hash = hashKey(record.source, record.dedupeKey);
       const owner = this.owners.get(hash);
       if (owner !== undefined && !(selfFree && owner === fileId)) {
         if (this.state.retired[owner] !== undefined) this.retiredHits.add(hash);

@@ -30,27 +30,38 @@ export function piRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()):
   return [join(base, 'sessions')];
 }
 
-function walk(dir: string, exts: string[], out: string[], failed: string[] | undefined): void {
+interface Walk {
+  exts: string[];
+  out: string[];
+  failed: string[] | undefined;
+  skipDirs: readonly string[];
+}
+
+function walk(dir: string, w: Walk): void {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch (err) {
     // A missing directory has nothing in it; any other error means its contents are unknown.
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') failed?.push(dir);
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') w.failed?.push(dir);
     return;
   }
   for (const entry of entries) {
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, exts, out, failed);
-    else if (entry.isFile() && exts.some((e) => entry.name.endsWith(e))) out.push(full);
+    if (entry.isDirectory()) {
+      if (!w.skipDirs.includes(entry.name)) walk(full, w);
+    } else if (entry.isFile() && w.exts.some((e) => entry.name.endsWith(e))) w.out.push(full);
   }
 }
 
-/** Lists matching files under `roots`. Directories that exist but can't be listed go to `failed`. */
-export function listLogFiles(roots: string[], exts: string[], failed?: string[]): string[] {
-  const out: string[] = [];
-  for (const root of roots) walk(root, exts, out, failed);
-  return out.sort();
+/**
+ * Lists matching files under `roots`. Directories that exist but can't be listed go to `failed`.
+ * A directory named in `skipDirs` is never entered, so it can't fail either.
+ */
+export function listLogFiles(roots: string[], exts: string[], failed?: string[], skipDirs: readonly string[] = []): string[] {
+  const w: Walk = { exts, out: [], failed, skipDirs };
+  for (const root of roots) walk(root, w);
+  return w.out.sort();
 }
 
 export function codexRolloutId(path: string): string | null {

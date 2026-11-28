@@ -937,29 +937,34 @@ describe('scanAll: Pi', () => {
     expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
     writePiFile(home, 'a', { replies: [reply('resp_y', T + 120_000, 1)] });
     expect(sync(l)).toEqual({ input: 3, output: 13, requests: 3 });
-    expect(l.ownsKey(b, `pi:resp_1:${T}`)).toBe(true);
-    expect(l.ownsKey(a, `pi:resp_1:${T}`)).toBe(false);
+    expect(l.ownsKey(b, `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(false);
     expect(l.rederivePending()).toBe(false);
   });
 
   it('a Claude key and a Pi key with the same raw string never suppress each other', () => {
-    // Claude's key is `${message.id}:${requestId}`: here `resp_1:${T}`, Pi's raw key for resp_1.
+    // Claude's key is `${message.id}:${requestId}`; this one is byte for byte Pi's key for resp_1.
+    const key = `pi:resp_1:${T}`;
     const line = JSON.stringify({
       type: 'assistant',
       timestamp: new Date(T).toISOString(),
       sessionId: 'sess-1',
       cwd: '/Users/x/repo',
       requestId: String(T),
-      message: { id: 'resp_1', model: 'claude-x', usage: { input_tokens: 1, output_tokens: 7 } },
+      message: { id: 'pi:resp_1', model: 'claude-x', usage: { input_tokens: 1, output_tokens: 7 } },
     });
     const claude = join(claudeDir(), 'a.jsonl');
     writeFileSync(claude, `${line}\n`);
     const pi = writePiFile(home, 'z', { replies: [reply('resp_1', T, 10)] });
     const l = new Ledger();
     expect(sync(l)).toEqual({ input: 2, output: 17, requests: 2 });
-    expect(l.ownsKey(claude, `resp_1:${T}`)).toBe(true);
-    expect(l.ownsKey(pi, `pi:resp_1:${T}`)).toBe(true);
+    expect(l.ownsKey(claude, key)).toBe(true);
+    expect(l.ownsKey(pi, key, 'pi')).toBe(true);
+    // A rewrite of either re-reads it whole; neither takes the other's reply.
+    writeFileSync(claude, `\n${line}\n`);
+    writePiFile(home, 'z', { replies: [reply('resp_1', T, 10)], cwd: '/w/repo' });
     expect(sync(l)).toEqual({ input: 2, output: 17, requests: 2 });
+    expect(l.rederivePending()).toBe(false);
   });
 
   it('Review Focus 3: a last reply without its newline counts once, after the newline arrives', () => {
@@ -1005,9 +1010,9 @@ describe('scanAll: Pi', () => {
     writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
     expect(sync(l, piOnly)).toEqual({ input: 2, output: 11, requests: 2 });
     expect(l.rederivePending()).toBe(true);
-    expect(l.ownsKey(b, `pi:resp_1:${T}`)).toBe(true);
+    expect(l.ownsKey(b, `pi:resp_1:${T}`, 'pi')).toBe(true);
     expect(sync(l)).toEqual({ input: 3, output: 16, requests: 3 });
-    expect(l.ownsKey(a, `pi:resp_1:${T}`)).toBe(true);
+    expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(true);
     expect(server.get(fileKeyOf(b))).toEqual([]);
     expect(l.rederivePending()).toBe(false);
   });
@@ -1029,8 +1034,28 @@ describe('scanAll: Pi', () => {
       chmodSync(dir, 0o755);
     }
     expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
-    expect(l.ownsKey(a, `pi:resp_1:${T}`)).toBe(true);
+    expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(true);
     expect(l.rederivePending()).toBe(false);
+  });
+
+  it.skipIf(!canChmod)('an unreadable subagent-artifacts directory does not keep a re-derive pending', () => {
+    const a = writePiFile(home, 'a', { replies: [reply('resp_x', T, 1)] });
+    writePiFile(home, 'b', { replies: [reply('resp_1', T, 10)] });
+    const l = new Ledger();
+    sync(l);
+    writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
+    sync(l, { ...opts, sources: ['pi'] });
+    expect(l.rederivePending()).toBe(true);
+    const artifacts = join(piSessions(), '--w-repo--', 'subagent-artifacts');
+    mkdirSync(artifacts);
+    chmodSync(artifacts, 0o000);
+    try {
+      expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+      expect(l.rederivePending()).toBe(false);
+      expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(true);
+    } finally {
+      chmodSync(artifacts, 0o755);
+    }
   });
 
   it('skips files under a subagent-artifacts directory', () => {
