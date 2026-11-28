@@ -68,7 +68,7 @@ export function foldWeekly(series: readonly SeriesPoint[]): SeriesPoint[] {
 export function isWeekly(series: readonly SeriesPoint[], key: RangeKey, now: Date): boolean {
   if (key !== "all") return false;
   const span = allTimeSpan(series, now);
-  return span !== null && enumerateDays(span.first, span.last).length > WEEKLY_AFTER_DAYS;
+  return span !== null && spansWeeks(span);
 }
 
 /**
@@ -88,10 +88,11 @@ export function fillPeriods(series: readonly SeriesPoint[], key: RangeKey, now: 
   } else if (key === "all") {
     const span = allTimeSpan(series, now);
     if (span === null) return [];
-    periods = enumerateDays(span.first, span.last);
-    if (periods.length > WEEKLY_AFTER_DAYS) {
+    if (spansWeeks(span)) {
       normalize = (period) => mondayOf(period.slice(0, 10));
-      periods = periods.filter((day, i) => i === 0 || weekday(day) === 1).map(normalize);
+      periods = enumerateDays(mondayOf(span.first), span.last, 7);
+    } else {
+      periods = enumerateDays(span.first, span.last);
     }
   } else {
     const today = localDay(now);
@@ -109,6 +110,11 @@ function allTimeSpan(series: readonly SeriesPoint[], now: Date): { first: string
   const today = localDay(now);
   const last = days[days.length - 1]!;
   return { first: days[0]!, last: last > today ? last : today };
+}
+
+/** More than 180 days, counted inclusively from the two date keys. */
+function spansWeeks(span: { first: string; last: string }): boolean {
+  return (dayMs(span.last) - dayMs(span.first)) / DAY_MS + 1 > WEEKLY_AFTER_DAYS;
 }
 
 function floorHour(ms: number): number {
@@ -138,11 +144,12 @@ function mondayOf(day: string): string {
   return addDays(day, -((weekday(day) + 6) % 7));
 }
 
-function enumerateDays(first: string, last: string): string[] {
+/** Every `step`-th day from `first` through `last`. */
+function enumerateDays(first: string, last: string, step = 1): string[] {
   const days: string[] = [];
   const end = dayMs(last);
   if (Number.isNaN(dayMs(first)) || Number.isNaN(end)) return days;
-  for (let cursor = dayMs(first); cursor <= end; cursor += DAY_MS) {
+  for (let cursor = dayMs(first); cursor <= end; cursor += step * DAY_MS) {
     days.push(new Date(cursor).toISOString().slice(0, 10));
   }
   return days;

@@ -1,16 +1,13 @@
-import { useEffect } from "react";
-import { getMe } from "@/lib/api";
 import { AppShell } from "../AppShell";
+import { AuthGuard } from "../AuthGuard";
 
-/** Placeholder until Task 11 builds the Usage page. */
+/** Placeholder until Task 11 builds the Usage page; keep the AuthGuard when replacing it. */
 export function UsagePage() {
-  useEffect(() => {
-    // An unauthenticated viewer gets a 401, which redirects to the gateway (lib/api).
-    getMe().catch(() => {});
-  }, []);
   return (
     <AppShell active="/">
-      <h1>Usage</h1>
+      <AuthGuard>
+        <h1>Usage</h1>
+      </AuthGuard>
     </AppShell>
   );
 }
