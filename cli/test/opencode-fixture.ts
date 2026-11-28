@@ -64,17 +64,18 @@ export function createV2Db(path: string, sessions: V2Session[], messages: V2Mess
     db.exec(`CREATE TABLE session_message (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
       time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)`);
-    const ins = db.prepare(
-      `INSERT INTO session_v2 (id, project_id, fork_session_id, fork_boundary, slug, directory, title,
-        version, time_created, time_updated) VALUES (?, 'prj', ?, ?, 'slug', ?, 'title', '1', ?, ?)`,
-    );
-    for (const s of sessions) {
-      ins.run(s.id, s.forkSessionId ?? null, s.forkBoundary ?? null, s.directory, s.timeUpdated, s.timeUpdated);
-    }
+    for (const s of sessions) insertV2Session(db, s);
     for (const m of messages) insertV2Message(db, m);
   } finally {
     db.close();
   }
+}
+
+export function insertV2Session(db: DatabaseSync, s: V2Session): void {
+  db.prepare(
+    `INSERT INTO session_v2 (id, project_id, fork_session_id, fork_boundary, slug, directory, title,
+      version, time_created, time_updated) VALUES (?, 'prj', ?, ?, 'slug', ?, 'title', '1', ?, ?)`,
+  ).run(s.id, s.forkSessionId ?? null, s.forkBoundary ?? null, s.directory, s.timeUpdated, s.timeUpdated);
 }
 
 export function insertV2Message(db: DatabaseSync, m: V2Message): void {
@@ -199,6 +200,17 @@ export function addOpenCodeReply(path: string, sessionId: string, n: number): vo
   const db = openWritable(path);
   try {
     insertV2Message(db, reply(sessionId, n));
+  } finally {
+    db.close();
+  }
+}
+
+/** Adds a session with `replies` rows to a `writeOpenCodeDb` database. */
+export function addOpenCodeSession(path: string, s: { id: string; directory?: string; replies: number }): void {
+  const db = openWritable(path);
+  try {
+    insertV2Session(db, { id: s.id, directory: s.directory ?? '/w/repo', timeUpdated: OPENCODE_T0 });
+    for (let n = 1; n <= s.replies; n++) insertV2Message(db, reply(s.id, n));
   } finally {
     db.close();
   }

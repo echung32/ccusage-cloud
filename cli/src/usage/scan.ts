@@ -339,12 +339,12 @@ function openOpenCode(pass: Pass): OpenCodePass | null {
 const sameSignature = (a: FileCursor, b: FileCursor) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.head === b.head;
 
 /**
- * Reads every session whose signature changed (or that needs a full read), then replaces each
- * one's entry whole. All are read before any is applied, so a failed read (logged once) leaves
- * every OpenCode entry as it was.
+ * Reads every session that is new, tombstoned, needs a full read or changed its signature,
+ * without touching the ledger. A failed read is logged once, clears `oc.ok` and stages nothing,
+ * so the scan neither discovers, reads nor drops any OpenCode session.
  */
-function readOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): void {
-  const prepared: Prepared[] = [];
+function stageOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): Prepared[] {
+  const staged: Prepared[] = [];
   for (const session of oc.sessions) {
     const fileId = openCodeFileId(session.id);
     const entry = ledger.file(fileId);
@@ -352,18 +352,14 @@ function readOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): void {
     try {
       const records = oc.db.records(session.id);
       const target: Target = { source: 'opencode', fileId, path: oc.path };
-      prepared.push({ target, kind: 'full', records, cursor: session.signature, switching: false });
+      staged.push({ target, kind: 'full', records, cursor: session.signature, switching: false });
     } catch (err) {
       oc.ok = false;
       skipOpenCode(err, pass);
-      return;
+      return [];
     }
   }
-  for (const p of prepared) {
-    pass.result.filesRead++;
-    // OpenCode records aren't deduped, so applying one never calls for a re-derive.
-    apply(ledger, p, pass.result);
-  }
+  return staged;
 }
 
 /** Pi's `subagent-artifacts/` directories are never entered (a non-goal of the spec). */
@@ -410,18 +406,26 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
         )
       : []),
   ];
-  // OpenCode never goes through readLines: its sessions are read from the database here.
+  // OpenCode never goes through readLines: its changed sessions are read from the database first,
+  // and its sessions are discovered only if every read succeeded.
   const oc = sources.has('opencode') ? openOpenCode(pass) : null;
-  const openCodeTargets: Target[] =
-    oc?.sessions.map((s) => ({ source: 'opencode', fileId: openCodeFileId(s.id), path: oc.path })) ?? [];
+  let staged: Prepared[] = [];
   try {
-    const all = [...targets, ...openCodeTargets];
-    for (const t of all.sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
-      ledger.discover(t.fileId, t.source, t.path);
-    }
-    if (oc) readOpenCode(ledger, oc, pass);
+    if (oc) staged = stageOpenCode(ledger, oc, pass);
   } finally {
     oc?.db.close();
+  }
+  const openCodeTargets: Target[] = oc?.ok
+    ? oc.sessions.map((s) => ({ source: 'opencode', fileId: openCodeFileId(s.id), path: oc.path }))
+    : [];
+  const all = [...targets, ...openCodeTargets];
+  for (const t of all.sort((a, b) => (a.fileId < b.fileId ? -1 : a.fileId > b.fileId ? 1 : 0))) {
+    ledger.discover(t.fileId, t.source, t.path);
+  }
+  for (const p of staged) {
+    result.filesRead++;
+    // OpenCode records aren't deduped, so applying one never calls for a re-derive.
+    apply(ledger, p, result);
   }
 
   for (const target of bySeq(ledger, targets)) {
