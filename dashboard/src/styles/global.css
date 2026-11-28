@@ -35,8 +35,26 @@
   color: var(--fg);
   background: var(--bg);
 }
+/* Theme override from the header toggle (<html data-theme>; see lib/theme.ts). */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #000;
+  --panel: #0a0a0a;
+  --border: #262626;
+  --fg: #fafafa;
+  --muted: #a3a3a3;
+  --danger: #f87171;
+  --warning: #fbbf24;
+  --segment-track: #0f0f0f;
+  --segment-active: #262626;
+  --segment-shadow: none;
+  --popover-shadow: 0 8px 24px rgb(0 0 0 / 0.5);
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #000;
     --panel: #0a0a0a;
     --border: #262626;
@@ -148,6 +166,12 @@ td {
 .topnav nav {
   display: flex;
   gap: 4px;
+}
+.theme-toggle {
+  margin-left: auto;
+}
+.theme-toggle button {
+  min-width: 30px;
 }
 .topnav nav a {
   padding: 6px 10px;

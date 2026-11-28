@@ -14,6 +14,20 @@ const { title = 'ccusage-cloud' } = Astro.props;
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
     <meta name="description" content="A personal workspace for understanding AI usage across your devices, sources, and projects." />
     <title>{title}</title>
+    <script is:inline>
+      // Apply the saved theme before paint, and again after client-side navigation
+      // swaps the document (lib/theme.ts owns the key and values).
+      (function () {
+        function apply() {
+          var t = null;
+          try { t = localStorage.getItem("ccusage-theme"); } catch (e) {}
+          if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+          else document.documentElement.removeAttribute("data-theme");
+        }
+        apply();
+        document.addEventListener("astro:after-swap", apply);
+      })();
+    </script>
     <ClientRouter />
   </head>
   <body>

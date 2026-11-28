@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ThemeToggle } from "./ThemeToggle";
 
 const NAV = [
   { href: "/", label: "Usage" },
@@ -36,6 +37,7 @@ export function AppShell({
             </a>
           ))}
         </nav>
+        <ThemeToggle />
       </header>
       <main id="main" tabIndex={-1}>
         {children}
