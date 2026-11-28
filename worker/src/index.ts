@@ -3,8 +3,9 @@ import { secureHeaders } from "hono/secure-headers";
 import * as v from "valibot";
 import type { AppBindings } from "./env";
 import { deviceAuth } from "./auth";
-import { IngestSchema, IngestDailySchema } from "./schema";
+import { IngestSchema, IngestDailySchema, IngestUsageSchema } from "./schema";
 import { upsertSessions, upsertDaily } from "./db";
+import { ingestUsageFiles, usageState } from "./usage_ingest";
 import { apiRoutes } from "./api";
 import { readApiRoutes } from "./read_api";
 import { bootstrapRoutes } from "./bootstrap";
@@ -86,6 +87,42 @@ app.post("/ingest/daily", deviceAuth, async (c) => {
     .bind(Date.now(), deviceId)
     .run();
   return c.json({ upserted });
+});
+
+// The CLI's own reader: per-file, rev-tagged hourly buckets (R31).
+app.post("/ingest/usage", deviceAuth, async (c) => {
+  const rl = await rateLimit(
+    c.env.RATE_LIMITS,
+    `ingest-usage:${c.var.device.deviceId}`,
+    600,
+    60,
+  );
+  if (!rl.ok) return c.json({ error: "rate limited" }, 429);
+  const body = await c.req.json().catch(() => null);
+  const parsed = v.safeParse(IngestUsageSchema, body);
+  if (!parsed.success) {
+    return c.json({ error: "invalid payload" }, 400);
+  }
+  const { userId, deviceId } = c.var.device;
+  const { files } = await ingestUsageFiles(
+    c.env.DB,
+    userId,
+    deviceId,
+    parsed.output.files,
+  );
+  return c.json({ files });
+});
+
+app.get("/ingest/state", deviceAuth, async (c) => {
+  const rl = await rateLimit(
+    c.env.RATE_LIMITS,
+    `ingest-state:${c.var.device.deviceId}`,
+    600,
+    60,
+  );
+  if (!rl.ok) return c.json({ error: "rate limited" }, 429);
+  const { userId, deviceId } = c.var.device;
+  return c.json({ files: await usageState(c.env.DB, userId, deviceId) });
 });
 
 app.post("/api/enroll", redeemEnrollCode);
