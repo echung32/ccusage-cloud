@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -53,7 +53,10 @@ describe('CLI sync end to end', () => {
   describe('ledger lock (R28)', () => {
     const cfgDir = () => join(home, 'xdg', 'ccusage-cloud');
     const lock = () => join(cfgDir(), 'ledger.lock');
-    const hold = (at: number) => writeFileSync(lock(), JSON.stringify({ pid: 999_999, at }));
+    const hold = (at: number) => {
+      writeFileSync(lock(), JSON.stringify({ pid: 999_999, at }));
+      utimesSync(lock(), new Date(at), new Date(at));
+    };
 
     it('skips sync and status while another sync holds the lock', async () => {
       writeClaudeFile(home, 's', { hours: 1 });
@@ -84,6 +87,19 @@ describe('CLI sync end to end', () => {
       expect(await run(['sync'])).toBe(0);
       expect(rec.bodies).toHaveLength(1);
       expect(existsSync(lock())).toBe(false);
+    });
+
+    it('exits non-zero when the lock is lost before a save (R29)', async () => {
+      writeClaudeFile(home, 's', { hours: 1 });
+      const rec = recordingFetch();
+      vi.stubGlobal('fetch', (async (url: string | URL, init?: RequestInit) => {
+        writeFileSync(lock(), JSON.stringify({ pid: 1, at: Date.now() }));
+        return rec.fetchFn(url, init);
+      }) as typeof fetch);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(await run(['sync'])).toBe(1);
+      expect(err.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/lost the ledger lock/);
     });
 
     it('removes the lock after a failed sync', async () => {

@@ -313,11 +313,20 @@ export class Ledger {
     }
   }
 
-  /** Whether the file must be uploaded: pending, or its uploaded form differs from the acknowledged one. */
+  /**
+   * Whether the file must be uploaded: pending (even while compacted and not yet re-read, R29), or
+   * its uploaded form differs from the acknowledged one.
+   */
   isDirty(fileId: string): boolean {
     const entry = this.state.files[fileId];
-    if (entry?.buckets == null) return false;
-    return entry.pending === true || hashBuckets(this.view(entry.buckets)) !== entry.ackedHash;
+    if (entry === undefined) return false;
+    if (entry.pending) return true;
+    return entry.buckets !== null && hashBuckets(this.view(entry.buckets)) !== entry.ackedHash;
+  }
+
+  /** Dirty with buckets to send; a pending compacted file waits for its re-read. */
+  private uploadable(fileId: string): boolean {
+    return this.state.files[fileId]!.buckets !== null && this.isDirty(fileId);
   }
 
   /** Compacts acknowledged files whose contents haven't changed for COLD_MS. Returns how many. */
@@ -335,7 +344,7 @@ export class Ledger {
 
   dirtyFiles(): DirtyFile[] {
     return Object.entries(this.state.files)
-      .filter(([id]) => this.isDirty(id))
+      .filter(([id]) => this.uploadable(id))
       .map(([id, e]) => ({
         fileKey: fileKeyOf(id),
         source: e.source,

@@ -99,6 +99,22 @@ const sessionsDir = () => {
 const setMtime = (path: string, ms: number) => utimesSync(path, new Date(ms), new Date(ms));
 
 describe('scanAll', () => {
+  it('counts a pending compacted file until re-read, and drops it once gone (R29)', () => {
+    const f = join(claudeDir(), 'sess-1.jsonl');
+    writeFileSync(f, `${claudeLine('a', 1)}\n`);
+    setMtime(f, Date.parse('2026-01-01T00:00:00Z'));
+    const l = new Ledger();
+    scanAll(l, opts);
+    upload(l);
+    l.compactCold(Date.parse('2026-02-01T00:00:00Z'));
+    l.markAllForRescan();
+    expect(l.stats()).toMatchObject({ files: 1, buckets: 0, dirtyFiles: 1 });
+    expect(l.dirtyFiles()).toEqual([]);
+    unlinkSync(f);
+    scanAll(l, opts);
+    expect(l.stats()).toEqual({ files: 0, buckets: 0, dirtyFiles: 0 });
+  });
+
   it('mid-write (Review Focus 1)', () => {
     const f = join(claudeDir(), 'sess-1.jsonl');
     const third = claudeLine('c', 300);

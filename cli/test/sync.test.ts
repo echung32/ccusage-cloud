@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config';
-import { chunkFiles, lastSyncAt, syncUsage, type SyncOpts } from '../src/sync';
+import { chunkFiles, lastSyncAt, LedgerLockLostError, syncUsage, type SyncOpts } from '../src/sync';
 import { Ledger } from '../src/usage/ledger';
 import type { DirtyFile } from '../src/usage/ledger';
 import { canonical, logEnv, recordingFetch, writeClaudeFile, writeCodexFile } from './usage-fixtures';
@@ -227,6 +227,21 @@ describe('syncUsage', () => {
     }
   });
 
+  it('stops without saving when the lock is lost mid-sync (R29)', async () => {
+    writeFiles(2, 3);
+    const rec = recordingFetch();
+    const stealing = (async (url: string | URL, init?: RequestInit) => {
+      // Another process took the lock over (as stale) while this one was uploading.
+      writeFileSync(join(home, 'cfg', 'ledger.lock'), JSON.stringify({ pid: 1, at: Date.now() }));
+      return rec.fetchFn(url, init);
+    }) as typeof fetch;
+    await expect(syncUsage(cfg, opts(stealing, { chunkSize: 3 }))).rejects.toThrow(LedgerLockLostError);
+    expect(rec.bodies).toHaveLength(1); // no second request
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(2); // the acknowledgement was not saved
+    expect(lastSyncAt(ledgerPath)).toBeNull();
+    expect(existsSync(join(home, 'cfg', 'ledger.lock'))).toBe(true); // the new owner's lock stays
+  });
+
   it('4xx not retried', async () => {
     writeFiles(1, 2);
     const rec = recordingFetch([400]);
@@ -274,5 +289,8 @@ describe('chunkFiles', () => {
   });
   it('returns no chunks for no files', () => {
     expect(chunkFiles([], 500)).toEqual([]);
+  });
+  it('throws on a chunk size that is not a positive integer', () => {
+    for (const n of [0, -2, 2.5, Number.NaN]) expect(() => chunkFiles([file(3)], n)).toThrow(/chunkSize/);
   });
 });

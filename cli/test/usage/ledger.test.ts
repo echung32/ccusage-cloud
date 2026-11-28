@@ -428,7 +428,9 @@ describe('Ledger', () => {
     // --rescan: every entry, compacted or empty, is re-read whole and re-uploaded.
     back.markAllForRescan();
     for (const id of ['A', 'E', 'C']) expect(back.file(id)!.needsFullRead).toBe(true);
-    expect(back.dirtyFiles().map((f) => f.fileKey)).toEqual([fileKeyOf('A')]); // compacted ones once re-read
+    // Compacted entries count as pending (status) but have nothing to send until re-read (R29).
+    expect(back.stats().dirtyFiles).toBe(3);
+    expect(back.dirtyFiles().map((f) => f.fileKey)).toEqual([fileKeyOf('A')]);
     back.save(path);
     const again = Ledger.load(path);
     expect(again.file('C')).toEqual(back.file('C'));

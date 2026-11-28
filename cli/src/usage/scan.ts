@@ -277,10 +277,11 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   rederive(ledger, targets, listFailed, zstd, opts, result);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
-  // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that.
+  // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,
+  // unless it is compacted: a pending compacted file (--rescan) has no buckets left to send.
   const present = new Set(targets.map((t) => t.fileId));
   for (const fileId of ledger.fileIds()) {
-    if (present.has(fileId) || ledger.isDirty(fileId)) continue;
+    if (present.has(fileId) || (ledger.isDirty(fileId) && ledger.file(fileId)!.buckets !== null)) continue;
     if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
   }
   ledger.compactCold(now);

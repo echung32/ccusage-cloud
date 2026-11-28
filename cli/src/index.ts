@@ -119,6 +119,7 @@ export async function run(argv: string[]): Promise<number> {
         console.log(BUSY);
         return 0;
       }
+      // A lost lock (LedgerLockLostError) is a failure too: this run stopped without saving.
       console.error(`Sync failed: ${(err as Error).message}`);
       return 1;
     }
@@ -136,7 +137,10 @@ export async function run(argv: string[]): Promise<number> {
     try {
       s = usageStatus(cfg);
     } catch (err) {
-      if (!(err instanceof LedgerBusyError)) throw err;
+      if (!(err instanceof LedgerBusyError)) {
+        console.error(`Status failed: ${(err as Error).message}`);
+        return 1;
+      }
       console.log(BUSY);
       return 0;
     }

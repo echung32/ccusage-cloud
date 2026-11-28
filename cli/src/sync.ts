@@ -1,16 +1,9 @@
-import {
-  chmodSync,
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Config } from './config';
+import { acquireLock, type LedgerLock, type LockHooks } from './ledger-lock';
+
+export { LedgerBusyError, LedgerLockLostError } from './ledger-lock';
 import { Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
 import type { UsageBucket } from './usage/types';
@@ -24,6 +17,7 @@ export interface SyncOpts {
   /** Re-read every file whole and re-upload it as a complete set, empty files included (R27). */
   rescan?: boolean;
   scan?: Partial<ScanOptions>;
+  lockHooks?: LockHooks;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -57,6 +51,12 @@ async function postJson(
   throw lastErr instanceof Error ? lastErr : new Error('request failed');
 }
 
+function assertChunkSize(chunkSize: number): void {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) {
+    throw new Error(`chunkSize must be a positive integer, got ${chunkSize}`);
+  }
+}
+
 /** Part of a file's upload. A file within the limit is a single segment. */
 export interface Segment {
   file: DirtyFile;
@@ -86,6 +86,7 @@ function segmentsOf(file: DirtyFile, chunkSize: number): Segment[] {
  * ordered segments sent in consecutive requests; an empty file (a deletion of its rows) counts as one.
  */
 export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
+  assertChunkSize(chunkSize);
   const chunks: Segment[][] = [];
   let current: Segment[] = [];
   let size = 0;
@@ -148,91 +149,15 @@ function saveLastSyncAt(ledgerFile: string, at: number): void {
   chmodSync(path, 0o600);
 }
 
+/** Saves the ledger only while this process still holds the lock (R29). */
+function checkpoint(ledger: Ledger, path: string, lock: LedgerLock): void {
+  lock.assertOwned();
+  ledger.save(path);
+  lock.refresh();
+}
+
 function scanOptions(cfg: Config, opts: SyncOpts): ScanOptions {
   return { redact: cfg.redactProjects ?? false, log: (m) => console.warn(m), ...opts.scan };
-}
-
-/** Thrown when another process holds the ledger lock; the ledger was not touched. */
-export class LedgerBusyError extends Error {
-  constructor() {
-    super('another sync is running');
-  }
-}
-
-/** A lock older than this is from a process that died without removing it. */
-export const LOCK_STALE_MS = 30 * 60 * 1000;
-
-function lockAge(path: string, now: number): number {
-  try {
-    const at = (JSON.parse(readFileSync(path, 'utf8')) as { at?: unknown }).at;
-    if (typeof at === 'number' && Number.isFinite(at)) return now - at;
-  } catch {
-    // Unreadable or half-written: fall back to its mtime.
-  }
-  try {
-    return now - statSync(path).mtimeMs;
-  } catch {
-    return Number.POSITIVE_INFINITY; // gone already
-  }
-}
-
-interface LedgerLock {
-  /** Re-stamps the lock so a long upload isn't mistaken for a stale one. */
-  refresh(): void;
-  /** Removes the lock if it is still ours. */
-  release(): void;
-}
-
-/**
- * Takes `ledger.lock` next to the ledger (R28), so one process at a time runs
- * load → scan → upload → save. A lock under LOCK_STALE_MS old means another sync is running.
- */
-function acquireLock(ledgerFile: string): LedgerLock {
-  const path = join(dirname(ledgerFile), 'ledger.lock');
-  mkdirSync(dirname(path), { recursive: true });
-  let token = '';
-  const write = (fd: number) => {
-    token = JSON.stringify({ pid: process.pid, at: Date.now() });
-    writeSync(fd, token);
-  };
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let fd: number;
-    try {
-      fd = openSync(path, 'wx', 0o600);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      if (attempt > 0 || lockAge(path, Date.now()) < LOCK_STALE_MS) throw new LedgerBusyError();
-      rmSync(path, { force: true }); // stale: take it over
-      continue;
-    }
-    try {
-      write(fd);
-    } finally {
-      closeSync(fd);
-    }
-    const ours = () => {
-      try {
-        return readFileSync(path, 'utf8') === token;
-      } catch {
-        return false;
-      }
-    };
-    return {
-      refresh() {
-        if (!ours()) return;
-        const fd = openSync(path, 'w', 0o600);
-        try {
-          write(fd);
-        } finally {
-          closeSync(fd);
-        }
-      },
-      release() {
-        if (ours()) rmSync(path, { force: true });
-      },
-    };
-  }
-  throw new LedgerBusyError();
 }
 
 /**
@@ -253,32 +178,30 @@ export async function syncUsage(
   const chunkSize = opts.chunkSize ?? 500;
   const retries = opts.retries ?? 3;
   const path = opts.ledgerPath ?? defaultLedgerPath();
-  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) {
-    throw new Error(`chunkSize must be a positive integer, got ${chunkSize}`);
-  }
+  assertChunkSize(chunkSize);
 
-  const lock = acquireLock(path);
+  const lock = acquireLock(path, opts.lockHooks);
   try {
     const ledger = Ledger.load(path);
     if (opts.rescan) ledger.markAllForRescan();
     const { filesRead } = scanAll(ledger, scanOptions(cfg, opts));
     const dirty = ledger.dirtyFiles();
     ledger.markPending(dirty.map((f) => f.fileKey));
-    ledger.save(path);
-    lock.refresh();
+    checkpoint(ledger, path, lock);
 
     let uploaded = 0;
     let chunks = 0;
     for (const chunk of chunkFiles(dirty, chunkSize)) {
       const body = { files: chunk.map(toWire) };
+      lock.assertOwned();
       await postJson(new URL('/ingest/usage', cfg.serverUrl), body, cfg.token, fetchFn, retries);
       // A file cut short mid-way stays dirty, so the next sync resends it whole, starting with replace.
       ledger.markClean(chunk.filter((s) => s.last).map((s) => s.file.fileKey));
-      ledger.save(path);
-      lock.refresh();
+      checkpoint(ledger, path, lock);
       uploaded += chunk.reduce((n, s) => n + s.buckets.length, 0);
       chunks += 1;
     }
+    lock.assertOwned();
     saveLastSyncAt(path, Date.now());
     return { uploaded, chunks, filesRead };
   } finally {
@@ -289,14 +212,14 @@ export async function syncUsage(
 /** Scans without uploading and saves the ledger, so it works offline. Takes the ledger lock. */
 export function usageStatus(
   cfg: Config,
-  opts: Pick<SyncOpts, 'ledgerPath' | 'scan'> = {},
+  opts: Pick<SyncOpts, 'ledgerPath' | 'scan' | 'lockHooks'> = {},
 ): { files: number; buckets: number; dirtyFiles: number; lastSyncAt: number | null } {
   const path = opts.ledgerPath ?? defaultLedgerPath();
-  const lock = acquireLock(path);
+  const lock = acquireLock(path, opts.lockHooks);
   try {
     const ledger = Ledger.load(path);
     scanAll(ledger, scanOptions(cfg, opts));
-    ledger.save(path);
+    checkpoint(ledger, path, lock);
     return { ...ledger.stats(), lastSyncAt: lastSyncAt(path) };
   } finally {
     lock.release();
