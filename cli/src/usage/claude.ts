@@ -1,4 +1,5 @@
 // Ported from pingdotgg/t3code apps/server/src/provider/Drivers/claudeUsage.ts@d0717f7 (MIT, Copyright (c) T3 Tools Inc.)
+import { isObject, parseTimestampMs } from './parse-helpers.js';
 import type { Speed, TokenTotals, UsageRecord } from './types.js';
 
 // Claude Code uses this model for local placeholders that never reached the API.
@@ -6,16 +7,6 @@ const CLAUDE_SYNTHETIC_MODEL = '<synthetic>';
 
 function tokenCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
-}
-
-function parseTimestampMs(value: unknown): number | null {
-  if (typeof value !== 'string') return null;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
 }
 
 function claudeTokens(usage: Record<string, unknown>): TokenTotals {
