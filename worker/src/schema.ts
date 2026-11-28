@@ -76,15 +76,17 @@ export const UsageFileSchema = v.pipe(
 );
 
 export const IngestUsageSchema = v.pipe(
-  v.object({
-    files: v.pipe(v.array(UsageFileSchema), v.maxLength(MAX_USAGE_BUCKETS)),
-  }),
+  v.object({ files: v.array(UsageFileSchema) }),
+  // R34: one weighted cap, where an entry with no buckets counts as one.
   v.check(
-    (b) => b.files.reduce((n, f) => n + f.buckets.length, 0) <= MAX_USAGE_BUCKETS,
-    `at most ${MAX_USAGE_BUCKETS} buckets per request`,
+    (b) => b.files.reduce((n, f) => n + Math.max(1, f.buckets.length), 0) <= MAX_USAGE_BUCKETS,
+    `at most ${MAX_USAGE_BUCKETS} buckets per request, an empty entry counting as one`,
   ),
-  // One entry per file, so each entry's accept decision is made against that file's stored state.
+  // R34: one entry per file, so each entry's accept decision is made against that file's stored state.
   v.check((b) => new Set(b.files.map((f) => f.fileKey)).size === b.files.length, 'duplicate fileKey'),
 );
+
+/** R35: the largest `POST /ingest/usage` body accepted, below D1's 2 MB limit on a bound string. */
+export const MAX_USAGE_BODY_BYTES = 1_500_000;
 
 export type UsageFilePayload = v.InferOutput<typeof UsageFileSchema>;

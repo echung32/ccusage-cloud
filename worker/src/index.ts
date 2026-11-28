@@ -3,7 +3,12 @@ import { secureHeaders } from "hono/secure-headers";
 import * as v from "valibot";
 import type { AppBindings } from "./env";
 import { deviceAuth } from "./auth";
-import { IngestSchema, IngestDailySchema, IngestUsageSchema } from "./schema";
+import {
+  IngestSchema,
+  IngestDailySchema,
+  IngestUsageSchema,
+  MAX_USAGE_BODY_BYTES,
+} from "./schema";
 import { upsertSessions, upsertDaily } from "./db";
 import { ingestUsageFiles, usageState } from "./usage_ingest";
 import { apiRoutes } from "./api";
@@ -98,7 +103,21 @@ app.post("/ingest/usage", deviceAuth, async (c) => {
     60,
   );
   if (!rl.ok) return c.json({ error: "rate limited" }, 429);
-  const body = await c.req.json().catch(() => null);
+  // R35: the body is bound to D1 as one string, so cap it before reading, then by its real size.
+  const declared = Number(c.req.header("content-length"));
+  if (declared > MAX_USAGE_BODY_BYTES) {
+    return c.json({ error: "payload too large" }, 413);
+  }
+  const raw = await c.req.arrayBuffer();
+  if (raw.byteLength > MAX_USAGE_BODY_BYTES) {
+    return c.json({ error: "payload too large" }, 413);
+  }
+  let body: unknown = null;
+  try {
+    body = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    // Invalid JSON fails validation below.
+  }
   const parsed = v.safeParse(IngestUsageSchema, body);
   if (!parsed.success) {
     return c.json({ error: "invalid payload" }, 400);

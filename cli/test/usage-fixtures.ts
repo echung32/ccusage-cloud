@@ -11,13 +11,15 @@ export interface ClaudeFileOpts {
   hours: number;
   sessionId?: string;
   cwd?: string;
+  /** The project directory's name; defaults to the encoded cwd (set it for a cwd too long for one). */
+  projectDir?: string;
   eol?: string;
 }
 
 /** Writes a Claude transcript with one assistant message per hour, so `hours` buckets. */
 export function writeClaudeFile(home: string, name: string, o: ClaudeFileOpts): string {
   const cwd = o.cwd ?? '/Users/x/repo';
-  const dir = join(home, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  const dir = join(home, '.claude', 'projects', o.projectDir ?? cwd.replace(/[^A-Za-z0-9]/g, '-'));
   mkdirSync(dir, { recursive: true });
   const start = Date.parse('2026-07-01T00:05:00.000Z');
   const lines = Array.from({ length: o.hours }, (_, i) =>

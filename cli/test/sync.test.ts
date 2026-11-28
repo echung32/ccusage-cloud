@@ -3,7 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config';
-import { chunkFiles, lastSyncAt, syncUsage, type SyncOpts } from '../src/sync';
+import {
+  chunkFiles,
+  lastSyncAt,
+  MAX_REQUEST_BYTES,
+  syncUsage,
+  toWire,
+  type Segment,
+  type SyncOpts,
+} from '../src/sync';
+import type { UsageBucket } from '../src/usage/types';
 import { COLD_MS, Ledger } from '../src/usage/ledger';
 import type { DirtyFile } from '../src/usage/ledger';
 import {
@@ -194,6 +203,23 @@ describe('syncUsage', () => {
     expect(new Set(entries.map((f) => f.hash)).size).toBe(1);
     expect(rec.server.rowsOf(entries[0]!.fileKey)).toHaveLength(1200);
     expect(rec.server.fileState(entries[0]!.fileKey)).toMatchObject({ complete: true });
+  });
+
+  it('splits 500 buckets with 3,900-byte project paths across requests under the byte budget (R35)', async () => {
+    writeClaudeFile(home, 'long', { hours: 500, cwd: `/${'d'.repeat(3899)}`, projectDir: 'long-cwd' });
+    writeClaudeFile(home, 'small', { hours: 2 });
+    const rec = recordingFetch();
+    const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500 }));
+    expect(res).toMatchObject({ uploaded: 502, rejected: 0 });
+    expect(rec.bodies.length).toBeGreaterThan(2);
+    for (const body of rec.bodies) {
+      expect(Buffer.byteLength(JSON.stringify(body))).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+      expect(new Set(body.files.map((f) => f.fileKey)).size).toBe(body.files.length);
+    }
+    const longKey = rec.server.fileKeys().find((k) => rec.server.rowsOf(k).length === 500)!;
+    expect(rec.server.rowsOf(longKey)[0]!.projectPath).toHaveLength(3900);
+    for (const f of rec.server.state().files) expect(f.complete).toBe(true);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
   });
 
   it('packs small files around a split file without reordering its segments', async () => {
@@ -636,11 +662,27 @@ describe('syncUsage', () => {
 });
 
 describe('chunkFiles', () => {
-  const file = (n: number, key = `k${n}`): DirtyFile => ({
+  const bucket = (i: number, pathBytes = 8): UsageBucket => ({
+    source: 'claude',
+    hour: `2026-07-01T${String(i % 24).padStart(2, '0')}`,
+    sessionId: `s${i}`,
+    model: 'claude-x',
+    speed: 'standard',
+    projectPath: 'p'.repeat(pathBytes),
+    tokens: { input: 1, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0, output: 1, reasoning: 0 },
+    requests: 1,
+    legacyIds: [],
+  });
+  const file = (n: number, key = `k${n}`, pathBytes?: number): DirtyFile => ({
     fileKey: key,
     source: 'claude',
-    buckets: Array.from({ length: n }, () => ({}) as DirtyFile['buckets'][number]),
+    buckets: Array.from({ length: n }, (_, i) => bucket(i, pathBytes)),
   });
+  /** The exact body bytes of a chunk, at the widest rev a sync can use. */
+  const bodyBytes = (chunk: Segment[]) =>
+    Buffer.byteLength(
+      JSON.stringify({ files: chunk.map((s) => toWire(s, Number.MAX_SAFE_INTEGER, '0123456789abcdef')) }),
+    );
   /** `key:size`, plus `@seg/segs` for a file split into several segments. */
   const shape = (chunks: ReturnType<typeof chunkFiles>) =>
     chunks.map((c) => c.map((g) => `${g.file.fileKey}:${g.buckets.length}${g.segs > 1 ? `@${g.seg}/${g.segs}` : ''}`));
@@ -669,5 +711,58 @@ describe('chunkFiles', () => {
   });
   it('throws on a chunk size that is not an integer from 1 to 500', () => {
     for (const n of [0, -2, 2.5, Number.NaN, 501]) expect(() => chunkFiles([file(3)], n)).toThrow(/chunkSize/);
+  });
+
+  it('splits by bytes (R35): 500 buckets with 3,900-byte paths need several requests', () => {
+    const chunks = chunkFiles([file(500, 'long', 3900)], 500);
+    expect(chunks.length).toBeGreaterThan(2);
+    for (const c of chunks) {
+      expect(c).toHaveLength(1);
+      expect(bodyBytes(c)).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+    }
+    const segs = chunks.map((c) => c[0]!);
+    expect(segs.map((s) => s.seg)).toEqual(segs.map((_, i) => i));
+    expect(new Set(segs.map((s) => s.segs))).toEqual(new Set([segs.length]));
+    expect(segs.flatMap((s) => s.buckets)).toEqual(file(500, 'long', 3900).buckets);
+  });
+
+  it('packs small files after a byte-split segment only while the budget allows', () => {
+    const one = bodyBytes(chunkFiles([file(1, 'a', 500)], 500)[0]!);
+    // Room for two such files per request, not three (the packer's estimate runs ~80 bytes over each entry).
+    const chunks = chunkFiles([file(1, 'a', 500), file(1, 'b', 500), file(1, 'c', 500)], 500, 2 * one + 250);
+    expect(shape(chunks)).toEqual([['a:1', 'b:1'], ['c:1']]);
+  });
+
+  it('throws on a single bucket over the byte budget', () => {
+    expect(() => chunkFiles([file(1, 'huge', MAX_REQUEST_BYTES)], 500)).toThrow(/over the 900000-byte request budget/);
+  });
+
+  it('never puts two segments of one file in a request, and keeps every limit (R34, R35)', () => {
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    for (let round = 0; round < 200; round++) {
+      const chunkSize = 1 + rand(8);
+      const maxBytes = 1500 + rand(3000);
+      const files = Array.from({ length: 1 + rand(6) }, (_, f) => ({
+        fileKey: `f${round}-${f}`,
+        source: 'claude' as const,
+        buckets: Array.from({ length: rand(20) }, (_, i) => bucket(i, rand(900))),
+      }));
+      const chunks = chunkFiles(files, chunkSize, maxBytes);
+      for (const c of chunks) {
+        expect(new Set(c.map((s) => s.file.fileKey)).size).toBe(c.length);
+        expect(c.reduce((n, s) => n + Math.max(1, s.buckets.length), 0)).toBeLessThanOrEqual(chunkSize);
+        expect(bodyBytes(c)).toBeLessThanOrEqual(maxBytes);
+      }
+      for (const f of files) {
+        const segs = chunks.flat().filter((s) => s.file.fileKey === f.fileKey);
+        expect(segs.map((s) => s.seg)).toEqual(segs.map((_, i) => i));
+        expect(segs.every((s) => s.segs === segs.length)).toBe(true);
+        expect(segs.flatMap((s) => s.buckets)).toEqual(f.buckets);
+      }
+    }
   });
 });

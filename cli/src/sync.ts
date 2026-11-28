@@ -120,32 +120,84 @@ export interface Segment {
   buckets: UsageBucket[];
 }
 
-function segmentsOf(file: DirtyFile, chunkSize: number): Segment[] {
-  const segs = Math.max(1, Math.ceil(file.buckets.length / chunkSize));
-  return Array.from({ length: segs }, (_, seg) => ({
-    file,
-    seg,
-    segs,
-    buckets: file.buckets.slice(seg * chunkSize, (seg + 1) * chunkSize),
-  }));
+/**
+ * The byte budget of one `POST /ingest/usage` body (R35), well under D1's 2 MB limit on the one
+ * string the worker binds it as; the worker answers 413 above 1.5 MB.
+ */
+export const MAX_REQUEST_BYTES = 900_000;
+
+/** `{"files":[` plus `]}`: a request's bytes outside its entries. */
+const REQUEST_ENVELOPE_BYTES = Buffer.byteLength(JSON.stringify({ files: [] }));
+
+/** An upper bound on an entry's bytes outside its buckets: widest rev, seg, segs and hash. */
+function entryHeaderBytes(file: DirtyFile): number {
+  const widest = Number.MAX_SAFE_INTEGER;
+  return Buffer.byteLength(
+    JSON.stringify({ fileKey: file.fileKey, source: file.source, rev: widest, hash: 'f'.repeat(64), seg: widest, segs: widest, buckets: [] }),
+  );
+}
+
+const bucketBytes = (b: UsageBucket) => Buffer.byteLength(JSON.stringify(wireBucket(b)));
+
+/** A segment with an upper bound on its serialized entry's bytes. */
+interface Sized {
+  segment: Segment;
+  bytes: number;
 }
 
 /**
- * Splits files into segments of at most `chunkSize` buckets and packs them, in order, into
- * requests of at most `chunkSize` buckets; an empty segment counts as one.
+ * Splits a file, in order, into segments of at most `chunkSize` buckets whose entry fits a request
+ * of `maxBytes` alone; a bucket is never split. An empty file is one empty segment.
  */
-export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
+function segmentsOf(file: DirtyFile, chunkSize: number, maxBytes: number): Sized[] {
+  const header = entryHeaderBytes(file);
+  const parts: Array<{ buckets: UsageBucket[]; bytes: number }> = [];
+  let current = { buckets: [] as UsageBucket[], bytes: header };
+  for (const b of file.buckets) {
+    const size = bucketBytes(b);
+    if (REQUEST_ENVELOPE_BYTES + header + size > maxBytes) {
+      throw new Error(
+        `a usage bucket of file ${file.fileKey} is ${size} bytes, over the ${maxBytes}-byte request budget`,
+      );
+    }
+    const grown = current.bytes + size + (current.buckets.length > 0 ? 1 : 0);
+    if (current.buckets.length > 0 && (current.buckets.length === chunkSize || REQUEST_ENVELOPE_BYTES + grown > maxBytes)) {
+      parts.push(current);
+      current = { buckets: [b], bytes: header + size };
+    } else {
+      current.buckets.push(b);
+      current.bytes = grown;
+    }
+  }
+  parts.push(current);
+  return parts.map((p, seg) => ({ segment: { file, seg, segs: parts.length, buckets: p.buckets }, bytes: p.bytes }));
+}
+
+/**
+ * Splits files into segments and packs them, in order, into requests of at most `chunkSize`
+ * buckets (an empty segment counts as one) and at most `maxBytes` of JSON body (R35).
+ *
+ * A request never holds two segments of one file (R34): a segment that isn't its file's last is
+ * full by count or by bytes, so the next segment of that file can't join its request.
+ */
+export function chunkFiles(files: DirtyFile[], chunkSize: number, maxBytes = MAX_REQUEST_BYTES): Segment[][] {
   assertChunkSize(chunkSize);
   const chunks: Segment[][] = [];
   let current: Segment[] = [];
   let size = 0;
-  for (const segment of files.flatMap((f) => segmentsOf(f, chunkSize))) {
+  let bytes = REQUEST_ENVELOPE_BYTES;
+  for (const { segment, bytes: entryBytes } of files.flatMap((f) => segmentsOf(f, chunkSize, maxBytes))) {
     const n = Math.max(1, segment.buckets.length);
-    if (current.length > 0 && size + n > chunkSize) {
+    if (current.length > 0 && (size + n > chunkSize || bytes + 1 + entryBytes > maxBytes)) {
       chunks.push(current);
       current = [];
       size = 0;
+      bytes = REQUEST_ENVELOPE_BYTES;
     }
+    if (current.some((s) => s.file.fileKey === segment.file.fileKey)) {
+      throw new Error(`internal error: two segments of file ${segment.file.fileKey} in one request (R34)`);
+    }
+    bytes += (current.length > 0 ? 1 : 0) + entryBytes;
     current.push(segment);
     size += n;
   }
@@ -154,7 +206,7 @@ export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
 }
 
 /** The `POST /ingest/usage` form of a segment: token channels flattened onto each bucket. */
-function toWire(segment: Segment, rev: number, hash: string) {
+export function toWire(segment: Segment, rev: number, hash: string) {
   return {
     fileKey: segment.file.fileKey,
     source: segment.file.source,
@@ -162,21 +214,25 @@ function toWire(segment: Segment, rev: number, hash: string) {
     hash,
     seg: segment.seg,
     segs: segment.segs,
-    buckets: segment.buckets.map((b) => ({
-      hour: b.hour,
-      sessionId: b.sessionId,
-      model: b.model,
-      speed: b.speed,
-      projectPath: b.projectPath,
-      input: b.tokens.input,
-      cacheRead: b.tokens.cacheRead,
-      cacheWrite5m: b.tokens.cacheWrite5m,
-      cacheWrite1h: b.tokens.cacheWrite1h,
-      output: b.tokens.output,
-      reasoning: b.tokens.reasoning,
-      requests: b.requests,
-      legacyIds: b.legacyIds,
-    })),
+    buckets: segment.buckets.map(wireBucket),
+  };
+}
+
+function wireBucket(b: UsageBucket) {
+  return {
+    hour: b.hour,
+    sessionId: b.sessionId,
+    model: b.model,
+    speed: b.speed,
+    projectPath: b.projectPath,
+    input: b.tokens.input,
+    cacheRead: b.tokens.cacheRead,
+    cacheWrite5m: b.tokens.cacheWrite5m,
+    cacheWrite1h: b.tokens.cacheWrite1h,
+    output: b.tokens.output,
+    reasoning: b.tokens.reasoning,
+    requests: b.requests,
+    legacyIds: b.legacyIds,
   };
 }
 

@@ -356,6 +356,7 @@ export async function syncUsage(cfg: Config, opts?: SyncOpts): Promise<{ uploade
 > - **R32.** An entry whose `rev` equals the stored rev but whose `hash` differs from the stored hash is **rejected** as a collision, with nothing touched. The CLI re-sends it at a higher rev on the next sync.
 > - Use a fixed number of `json_each`-based statements per request in one `db.batch`.
 > - Response: `{ files: [{ fileKey, seg, accepted }] }`.
+> - **R34.** At most one entry per fileKey per request; a duplicate is a 400. The single size cap is 500 weighted buckets, where an empty entry counts as 1; there is no separate entry-count cap. The CLI packer asserts one entry per fileKey.
 >
 > **`GET /ingest/state`** (device-token auth)
 > - Returns `{ files: [{ fileKey, rev, hash, complete }] }` for the device, where `complete` = the count of segment rows at the current rev equals `segs`.

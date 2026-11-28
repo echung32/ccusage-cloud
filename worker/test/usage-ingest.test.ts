@@ -133,7 +133,34 @@ describe('POST /ingest/usage: auth & validation', () => {
     expect(res.status).toBe(400);
   });
 
-  it('400s on the same fileKey twice in one request', async () => {
+  it('counts an empty entry as one bucket toward the 500 cap (R34)', async () => {
+    const { token } = await seedDevice(env);
+    const empties = (n: number) => Array.from({ length: n }, () => entry({ fileKey: fileKey(), buckets: [] }));
+    expect((await postRaw(token, { files: empties(500) })).status).toBe(200);
+    expect((await postRaw(token, { files: empties(501) })).status).toBe(400);
+    const full = entry({ fileKey: fileKey(), buckets: hours(499) });
+    expect((await postRaw(token, { files: [full, ...empties(1)] })).status).toBe(200);
+    const fuller = entry({ fileKey: fileKey(), buckets: hours(500) });
+    expect((await postRaw(token, { files: [fuller, ...empties(1)] })).status).toBe(400);
+  });
+
+  it('413s on a body over 1.5 MB, before validating it (R35)', async () => {
+    const { token } = await seedDevice(env);
+    const res = await postRaw(token, { files: [], pad: 'x'.repeat(1_500_000) });
+    expect(res.status).toBe(413);
+  });
+
+  it('stores a valid body of 1.4 MB (R35)', async () => {
+    const { token, userId, deviceId } = await seedDevice(env);
+    const key = fileKey();
+    const body = { files: [entry({ fileKey: key, buckets: hours(500, 0, { projectPath: 'p'.repeat(2700) }) })] };
+    expect(new TextEncoder().encode(JSON.stringify(body)).length).toBeGreaterThan(1_400_000);
+    const res = await postRaw(token, body);
+    expect(res.status).toBe(200);
+    expect(await rowsOf(userId, deviceId, key)).toHaveLength(500);
+  });
+
+  it('400s on the same fileKey twice in one request (R34)', async () => {
     const { token } = await seedDevice(env);
     const key = fileKey();
     const res = await postRaw(token, {
