@@ -67,12 +67,22 @@ function dateCodexBaseline(state: CodexState, timestampMs: number) {
   state.latestCumulativeAtMs = Math.max(state.latestCumulativeAtMs ?? timestampMs, timestampMs);
 }
 
-// A zeroed baseline rebases the counters, so the sequence start measured against it is forgotten.
+// A zeroed baseline rebases the counters, so the sequence starts measured against it are forgotten.
 function rebaseCodexUsage(state: CodexState, cumulative: CodexTokenUsage, timestampMs: number) {
   state.lastCumulativeUsage = cumulative;
   dateCodexBaseline(state, timestampMs);
   state.unreportedRequests = null;
-  if (cumulative.input_tokens + cumulative.output_tokens === 0) state.sequenceStartSignature = null;
+  if (cumulative.input_tokens + cumulative.output_tokens === 0) state.seenSequenceStarts = [];
+}
+
+/** Enough to recognise any replayed start in a rollout; the oldest is dropped beyond it. */
+const MAX_SEEN_SEQUENCE_STARTS = 64;
+
+function rememberSequenceStart(state: CodexState, sequenceStart: string) {
+  state.seenSequenceStarts.push(sequenceStart);
+  if (state.seenSequenceStarts.length > MAX_SEEN_SEQUENCE_STARTS) {
+    state.seenSequenceStarts.splice(0, state.seenSequenceStarts.length - MAX_SEEN_SEQUENCE_STARTS);
+  }
 }
 
 function advanceCodexUsage(previous: CodexTokenUsage | null, last: CodexTokenUsage) {
@@ -142,7 +152,8 @@ export interface CodexState {
   sawSessionMeta: boolean;
   lastUsageSignature: string | null;
   lastCumulativeUsage: CodexTokenUsage | null;
-  sequenceStartSignature: string | null;
+  /** Signatures (`[timestampMs, last]`) of the counter restarts billed so far, oldest first. */
+  seenSequenceStarts: string[];
   /** null when no baseline move has been dated yet. */
   latestCumulativeAtMs: number | null;
   /** `token_usage_record` usage since the last cumulative snapshot, one entry per record. */
@@ -163,7 +174,7 @@ export function initialCodexState(): CodexState {
     sawSessionMeta: false,
     lastUsageSignature: null,
     lastCumulativeUsage: null,
-    sequenceStartSignature: null,
+    seenSequenceStarts: [],
     latestCumulativeAtMs: null,
     unreportedRequests: null,
     requestLedgerActive: false,
@@ -351,14 +362,10 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
     // A session resumed in a new Codex process restarts its cumulative counters at this request.
     const restarted = CODEX_USAGE_FIELDS.every((key) => cumulative[key] === last[key]);
     const sequenceStart = JSON.stringify([timestampMs, last]);
-    // The same event is a replay, and so is a restart from before the baseline's time (an earlier
-    // sequence start re-emitted after a later restart). A later request can restart with identical
-    // counters. The retained baseline keeps its own age.
-    if (
-      restarted &&
-      (sequenceStart === state.sequenceStartSignature ||
-        (latestCumulativeAtMs !== null && timestampMs < latestCumulativeAtMs))
-    ) {
+    // Only an already-billed start event is a replay, whatever its timestamp; an unseen one is a
+    // genuine restart, and a later request can restart with identical counters. A replay keeps the
+    // current baseline, its age and the requests still pending against it.
+    if (restarted && state.seenSequenceStarts.includes(sequenceStart)) {
       keepBaseline();
       return [];
     }
@@ -392,7 +399,7 @@ export function parseCodexLine(line: string, state: CodexState): UsageRecord[] {
     } else if (!restarted && rewound) {
       noteMalformedRecord(state, discardedRequests(pending, last));
     }
-    if (restarted) state.sequenceStartSignature = sequenceStart;
+    if (restarted) rememberSequenceStart(state, sequenceStart);
   } else {
     if (signature === state.lastUsageSignature) return [];
     // Advance expected totals for billed legacy requests so a cumulative re-emission is stale.

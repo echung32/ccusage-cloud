@@ -274,6 +274,61 @@ describe('parseCodexLine', () => {
     expect(state.malformedRecords).toBe(0);
   });
 
+  const billedInputs = (lines: string[], state = initialCodexState()) =>
+    feed([sessionMeta({}), turnContext('gpt-6.2-sol'), ...lines], state)
+      .flat()
+      .map((r) => r.tokens.input);
+
+  it('a replayed start is not billed again when two starts share a millisecond', () => {
+    const state = initialCodexState();
+    const U10 = usage(10, 0, 0);
+    const U5 = usage(5, 0, 0);
+    expect(
+      billedInputs([tokenCount(U10, U10, 1000), tokenCount(U5, U5, 1000), tokenCount(U10, U10, 1000)], state),
+    ).toEqual([10, 5]);
+    expect(state.malformedRecords).toBe(0);
+  });
+
+  it('bills an unseen restart stamped before the baseline', () => {
+    const state = initialCodexState();
+    const U10 = usage(10, 0, 0);
+    const U5 = usage(5, 0, 0);
+    expect(
+      billedInputs(
+        [
+          tokenCount(U10, U10, 1000),
+          tokenCount(usage(20, 0, 0), usage(30, 0, 0), 2000),
+          tokenCount(U5, U5, 1999),
+          tokenCount(usage(3, 0, 0), usage(8, 0, 0), 2001),
+        ],
+        state,
+      ),
+    ).toEqual([10, 20, 5, 3]);
+    expect(state.malformedRecords).toBe(0);
+  });
+
+  it('forgets seen starts once the counters reset to zero', () => {
+    const U10 = usage(10, 0, 0);
+    const marker = { ...usage(0, 0, 0), total_tokens: 26387 };
+    expect(
+      billedInputs([
+        tokenCount(U10, U10, 1000),
+        tokenCount(marker, usage(0, 0, 0), 1500),
+        tokenCount(U10, U10, 1000),
+        tokenCount(usage(3, 0, 0), usage(13, 0, 0), 2000),
+      ]),
+    ).toEqual([10, 10, 3]);
+  });
+
+  it('keeps at most 64 seen starts', () => {
+    const state = initialCodexState();
+    const start = (index: number) => usage(10 + index, 0, 0);
+    const starts = Array.from({ length: 70 }, (_, index) => tokenCount(start(index), start(index), 1000 + index));
+    expect(billedInputs(starts, state)).toHaveLength(70);
+    expect(state.seenSequenceStarts).toHaveLength(64);
+    expect(state.seenSequenceStarts[0]).toBe(JSON.stringify([T0 + 1006, start(6)]));
+  });
+
   it('skips invalid JSON', () => {
     expect(parseCodexLine('{not json', initialCodexState())).toEqual([]);
   });
