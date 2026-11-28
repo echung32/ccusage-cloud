@@ -92,7 +92,9 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
 - **Roots:** `$PI_CODING_AGENT_DIR/sessions` if set (Pi's own override), else
   `~/.pi/agent/sessions`, on every OS (`os.homedir()`). Listed with `listLogFiles(['.jsonl'])`,
   skipping any path with a `subagent-artifacts` directory segment.
-- **File id:** the path, like Claude. Read with `readLines` with `appendable: false`: a changed
+- **File id:** `pi:<path>` (the entry's `path` and legacy ids use the bare path): Codex keys a
+  rollout without a uuid by its bare path, and `CODEX_HOME` may name the same directory as
+  `PI_CODING_AGENT_DIR` (final review I3). Read with `readLines` with `appendable: false`: a changed
   Pi file is always read whole (they are small), so the header's `cwd` is always seen and no
   parser state is persisted. *Planning call.*
 - **Records:** one per assistant `message` line with a `usage` object. Timestamp: the line's ISO

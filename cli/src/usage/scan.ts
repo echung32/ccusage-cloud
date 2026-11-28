@@ -366,6 +366,12 @@ function stageOpenCode(ledger: Ledger, oc: OpenCodePass, pass: Pass): Prepared[]
 const PI_SKIP_DIRS = ['subagent-artifacts'];
 
 /**
+ * A Pi file's ledger id. It is source-qualified because Codex keys a rollout without a uuid by its
+ * bare path, and CODEX_HOME and PI_CODING_AGENT_DIR may name the same directory.
+ */
+export const piFileId = (path: string) => `pi:${path}`;
+
+/**
  * Reads new lines from every Claude and Codex log into the ledger, in first-sight order, each
  * changed Pi file whole, and each changed OpenCode session from OpenCode's database (one entry per
  * session, read whole).
@@ -403,7 +409,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
       : []),
     ...(sources.has('pi')
       ? listLogFiles(piRoots(opts.env, opts.home), ['.jsonl'], listFailed, PI_SKIP_DIRS).map(
-          (path): Target => ({ source: 'pi', fileId: path, path }),
+          (path): Target => ({ source: 'pi', fileId: piFileId(path), path }),
         )
       : []),
   ];

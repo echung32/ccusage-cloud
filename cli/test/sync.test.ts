@@ -14,7 +14,7 @@ import {
 } from '../src/sync';
 import type { UsageBucket } from '../src/usage/types';
 import { COLD_MS, fileKeyOf, Ledger } from '../src/usage/ledger';
-import { scanAll } from '../src/usage/scan';
+import { piFileId, scanAll } from '../src/usage/scan';
 import type { DirtyFile } from '../src/usage/ledger';
 import type { SqliteModule } from '../src/usage/opencode';
 import { addOpenCodeReply, deleteOpenCodeSession, writeOpenCodeDb } from './opencode-fixture';
@@ -713,7 +713,7 @@ describe('syncUsage', () => {
       await syncUsage(cfg, opts(rec.fetchFn));
       const second = writePiFile(home, late, { replies: replies[late] });
       await syncUsage(cfg, opts(rec.fetchFn));
-      const outputOf = (path: string) => rec.server.rowsOf(fileKeyOf(path)).reduce((n, b) => n + Number(b['output']), 0);
+      const outputOf = (path: string) => rec.server.rowsOf(fileKeyOf(piFileId(path))).reduce((n, b) => n + Number(b['output']), 0);
       expect(outputOf(first)).toBe(10 + own[early]);
       expect(outputOf(second)).toBe(own[late]);
       expect(rec.server.totalTokens()).toBe(3 + 10 + 3 + 2); // one input token per reply counted

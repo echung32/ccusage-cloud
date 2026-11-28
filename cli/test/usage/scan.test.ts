@@ -5,7 +5,7 @@ import * as zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { redactPath } from '../../src/redact.js';
 import { fileKeyOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
-import { scanAll, type ScanOptions } from '../../src/usage/scan.js';
+import { piFileId, scanAll, type ScanOptions } from '../../src/usage/scan.js';
 import { loadSqlite, type SqliteDb, type SqliteModule } from '../../src/usage/opencode.js';
 import type { UsageBucket } from '../../src/usage/types.js';
 import { addOpenCodeReply, addOpenCodeSession, deleteOpenCodeSession, writeOpenCodeDb } from '../opencode-fixture.js';
@@ -919,16 +919,16 @@ describe('scanAll: Pi', () => {
     expect(sync(l, { ...opts, now })).toEqual(totals);
     unlinkSync(a);
     expect(sync(l, { ...opts, now })).toEqual(totals);
-    expect(l.file(a)).toBeUndefined();
+    expect(l.file(piFileId(a))).toBeUndefined();
     // Rewritten, so read whole again: the deleted owner still holds resp_1.
     writePiFile(home, 'b', { replies: [reply('resp_b', T + 120_000, 2), reply('resp_1', T, 10)] });
     expect(scanAll(l, { ...opts, now: now + TOMBSTONE_MS - 1 }).filesRead).toBe(1);
     upload(l);
     expect(serverTotals()).toEqual(totals);
-    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2);
+    expect(sumOf(server.get(fileKeyOf(piFileId(b)))!).output).toBe(2);
     // Once the tombstone expires, the server's rows of the deleted owner stay the single count.
     expect(sync(l, { ...opts, now: now + TOMBSTONE_MS })).toEqual(totals);
-    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2);
+    expect(sumOf(server.get(fileKeyOf(piFileId(b)))!).output).toBe(2);
     expect(l.rederivePending()).toBe(false);
   });
 
@@ -939,8 +939,8 @@ describe('scanAll: Pi', () => {
     expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
     writePiFile(home, 'a', { replies: [reply('resp_y', T + 120_000, 1)] });
     expect(sync(l)).toEqual({ input: 3, output: 13, requests: 3 });
-    expect(l.ownsKey(b, `pi:resp_1:${T}`, 'pi')).toBe(true);
-    expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(false);
+    expect(l.ownsKey(piFileId(b), `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(l.ownsKey(piFileId(a), `pi:resp_1:${T}`, 'pi')).toBe(false);
     expect(l.rederivePending()).toBe(false);
   });
 
@@ -961,7 +961,7 @@ describe('scanAll: Pi', () => {
     const l = new Ledger();
     expect(sync(l)).toEqual({ input: 2, output: 17, requests: 2 });
     expect(l.ownsKey(claude, key)).toBe(true);
-    expect(l.ownsKey(pi, key, 'pi')).toBe(true);
+    expect(l.ownsKey(piFileId(pi), key, 'pi')).toBe(true);
     // A rewrite of either re-reads it whole; neither takes the other's reply.
     writeFileSync(claude, `\n${line}\n`);
     writePiFile(home, 'z', { replies: [reply('resp_1', T, 10)], cwd: '/w/repo' });
@@ -996,7 +996,7 @@ describe('scanAll: Pi', () => {
     const buckets = l.dirtyFiles().flatMap((x) => x.buckets);
     expect(buckets).toHaveLength(2);
     expect(buckets.every((b) => b.projectPath === '-w-app')).toBe(true);
-    expect(l.file(f)!.codexState).toBeUndefined();
+    expect(l.file(piFileId(f))!.codexState).toBeUndefined();
   });
 
   it('--source pi reads only Pi files, and a pending re-derive waits for a scan that reads Claude too', () => {
@@ -1006,16 +1006,16 @@ describe('scanAll: Pi', () => {
     const piOnly: ScanOptions = { ...opts, sources: ['pi'] };
     const l = new Ledger();
     expect(scanAll(l, piOnly).filesRead).toBe(2);
-    expect(l.fileIds().sort()).toEqual([a, b].sort());
+    expect(l.fileIds().sort()).toEqual([a, b].map(piFileId).sort());
     upload(l);
     // The earlier file gets a copy of b's reply: ownership is out of order.
     writePiFile(home, 'a', { replies: [reply('resp_x', T, 1), reply('resp_1', T, 10)] });
     expect(sync(l, piOnly)).toEqual({ input: 2, output: 11, requests: 2 });
     expect(l.rederivePending()).toBe(true);
-    expect(l.ownsKey(b, `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(l.ownsKey(piFileId(b), `pi:resp_1:${T}`, 'pi')).toBe(true);
     expect(sync(l)).toEqual({ input: 3, output: 16, requests: 3 });
-    expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(true);
-    expect(server.get(fileKeyOf(b))).toEqual([]);
+    expect(l.ownsKey(piFileId(a), `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(server.get(fileKeyOf(piFileId(b)))).toEqual([]);
     expect(l.rederivePending()).toBe(false);
   });
 
@@ -1036,7 +1036,7 @@ describe('scanAll: Pi', () => {
       chmodSync(dir, 0o755);
     }
     expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
-    expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(true);
+    expect(l.ownsKey(piFileId(a), `pi:resp_1:${T}`, 'pi')).toBe(true);
     expect(l.rederivePending()).toBe(false);
   });
 
@@ -1054,7 +1054,7 @@ describe('scanAll: Pi', () => {
     try {
       expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
       expect(l.rederivePending()).toBe(false);
-      expect(l.ownsKey(a, `pi:resp_1:${T}`, 'pi')).toBe(true);
+      expect(l.ownsKey(piFileId(a), `pi:resp_1:${T}`, 'pi')).toBe(true);
     } finally {
       chmodSync(artifacts, 0o755);
     }
@@ -1070,6 +1070,19 @@ describe('scanAll: Pi', () => {
     expect(l.fileIds()).toEqual([]);
   });
 
+  it('I3: with CODEX_HOME and PI_CODING_AGENT_DIR the same directory, Pi still counts its files', () => {
+    const agent = join(home, '.pi', 'agent');
+    const both = { ...opts, env: { CODEX_HOME: agent, PI_CODING_AGENT_DIR: agent } };
+    const f = writePiFile(home, `2026-10-08T11-44-32-796Z_01a11b54-501b-7667-a4f2-7c59ee5b6f82`, {
+      replies: [reply('resp_1', T, 10)],
+    });
+    const l = new Ledger();
+    expect(sync(l, both)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(l.file(piFileId(f))).toMatchObject({ source: 'pi', path: f });
+    expect(sync(l, both)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(scanAll(l, both).filesRead).toBe(0);
+  });
+
   it('skips files under a subagent-artifacts directory', () => {
     const f = writePiFile(home, 's', { replies: [reply('resp_1', T, 10)] });
     const nested = join(piSessions(), 'x', 'subagent-artifacts');
@@ -1077,7 +1090,7 @@ describe('scanAll: Pi', () => {
     writeFileSync(join(nested, 'task.jsonl'), readFileSync(f));
     const l = new Ledger();
     expect(scanAll(l, opts).filesRead).toBe(1);
-    expect(l.fileIds()).toEqual([f]);
+    expect(l.fileIds()).toEqual([piFileId(f)]);
   });
 });
 
