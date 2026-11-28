@@ -166,8 +166,8 @@ describe("UsagePage", () => {
     expect(rows.map((row) => row.querySelector(".usage-provider-name")!.textContent)).toEqual([
       "Claude Code",
       "Codex",
-      "pi",
-      "opencode",
+      "Pi",
+      "OpenCode",
     ]);
     expect(within(rows[0]!).getByText("165 sessions")).toBeInTheDocument();
     expect(within(rows[0]!).getByText("$3,281.69")).toBeInTheDocument();
@@ -336,7 +336,7 @@ describe("UsagePage", () => {
     await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
     await userEvent.click(screen.getByRole("button", { name: /All providers/ }));
     const items = screen.getAllByRole("menuitemcheckbox").map((item) => item.textContent);
-    expect(items).toEqual(["All providers", "Claude Code", "Codex", "opencode", "pi"]);
+    expect(items).toEqual(["All providers", "Claude Code", "Codex", "Pi", "OpenCode"]);
     await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Claude Code" }));
     expect(screen.getByRole("menuitemcheckbox", { name: "Claude Code" })).toHaveAttribute("aria-checked", "false");
     await waitFor(() => expect(usageCalls(f)).toHaveLength(2));

@@ -3,14 +3,14 @@ import { basename, dirname, join } from 'node:path';
 import { isCodexState, type CodexState } from './codex.js';
 import type { FileCursor } from './files.js';
 import { isObject } from './parse-helpers.js';
-import { ZERO_TOTALS, type Source, type TokenTotals, type UsageBucket } from './types.js';
+import { ALL_SOURCES, ZERO_TOTALS, type Source, type TokenTotals, type UsageBucket } from './types.js';
 
 export const CHANNELS = Object.keys(ZERO_TOTALS) as (keyof TokenTotals)[];
 /** Channels that are billed separately; `reasoning` is already inside `output`. */
 const BILLED: readonly (keyof TokenTotals)[] = ['input', 'cacheRead', 'cacheWrite5m', 'cacheWrite1h', 'output'];
 export const HASH_BYTES = 8;
 const LEDGER_VERSION = 1;
-const SOURCES: readonly unknown[] = ['claude', 'codex'];
+const SOURCES: readonly unknown[] = ALL_SOURCES;
 const SPEEDS: readonly unknown[] = ['standard', 'fast', 'ultrafast'];
 const HEX16 = /^[0-9a-f]{16}$/;
 /** A cursor head is a 16-hex hash, or '' for a `.zst` or a file not yet read. */

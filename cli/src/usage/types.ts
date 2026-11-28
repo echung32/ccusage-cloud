@@ -1,4 +1,7 @@
-export type Source = 'claude' | 'codex';
+export type Source = 'claude' | 'codex' | 'pi' | 'opencode';
+export const ALL_SOURCES: readonly Source[] = ['claude', 'codex', 'pi', 'opencode'];
+/** Sources whose reader dedupes records by `dedupeKey`. */
+export const DEDUPED_SOURCES: ReadonlySet<Source> = new Set<Source>(['claude', 'pi']);
 export type Speed = 'standard' | 'fast' | 'ultrafast';
 
 export interface TokenTotals {

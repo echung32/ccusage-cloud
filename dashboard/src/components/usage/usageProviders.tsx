@@ -1,10 +1,15 @@
 /**
- * How a usage source is shown: its name, color and glyph. `claude` and `codex` are what the
- * reader emits; legacy sources (`pi`, `opencode`, `claude-code`, …) show their raw id.
+ * How a usage source is shown: its name, color and glyph. `claude`, `codex`, `pi` and `opencode` are
+ * what the reader emits; other legacy sources (`claude-code`, …) show their raw id.
  * Glyphs are simple marks, not trademark logos.
  */
 
-const LABELS: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
+const LABELS: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "Pi",
+  opencode: "OpenCode",
+};
 const COLORS: Record<string, string> = {
   claude: "var(--provider-claude)",
   codex: "var(--provider-codex)",
@@ -14,7 +19,7 @@ const COLORS: Record<string, string> = {
 /** Neutral grays for other legacy sources, picked by id so a source keeps its gray. */
 const OTHER_COLORS = ["var(--provider-other)", "var(--provider-other-2)", "var(--provider-other-3)"];
 /** Menu and legend order: the current sources first, then the rest alphabetically. */
-const ORDER = ["claude", "codex"];
+const ORDER = ["claude", "codex", "pi", "opencode"];
 
 export function providerLabel(source: string): string {
   return LABELS[source] ?? source;

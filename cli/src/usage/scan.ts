@@ -14,7 +14,7 @@ import {
   type ZstdFn,
 } from './files.js';
 import type { Ledger } from './ledger.js';
-import type { Source, UsageRecord } from './types.js';
+import { ALL_SOURCES, type Source, type UsageRecord } from './types.js';
 
 export interface ScanOptions {
   env?: NodeJS.ProcessEnv;
@@ -300,7 +300,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-uploading usage.');
   // First, so the keys it retires are settled by this scan's re-derive.
   ledger.expireTombstones(now);
-  const sources = new Set<Source>(opts.sources ?? ['claude', 'codex']);
+  const sources = new Set<Source>(opts.sources ?? ALL_SOURCES);
   const listFailed: string[] = [];
   const targets: Target[] = [
     ...(sources.has('claude')

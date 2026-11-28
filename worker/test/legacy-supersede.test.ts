@@ -18,7 +18,7 @@ beforeEach(async () => {
 let n = 0;
 
 /** A 40-token session `S` from the new reader, naming `S` as the legacy id it replaces. */
-async function uploadNew(token: string, source = 'claude') {
+async function uploadNew(token: string, source = 'claude', sessionId = 'S') {
   n += 1;
   const res = await SELF.fetch('https://example.com/ingest/usage', {
     method: 'POST',
@@ -35,7 +35,7 @@ async function uploadNew(token: string, source = 'claude') {
           buckets: [
             {
               hour: '2026-07-01T00',
-              sessionId: 'S',
+              sessionId,
               model: 'claude-x',
               speed: 'standard',
               projectPath: '/w/main',
@@ -46,7 +46,7 @@ async function uploadNew(token: string, source = 'claude') {
               output: 30,
               reasoning: 0,
               requests: 1,
-              legacyIds: ['S'],
+              legacyIds: [sessionId],
             },
           ],
         },
@@ -58,7 +58,7 @@ async function uploadNew(token: string, source = 'claude') {
 }
 
 /** The same 40-token session as an old (ccusage) client posts it to `/ingest`. */
-async function uploadLegacy(token: string, projectPath = '/w/main', source = 'claude') {
+async function uploadLegacy(token: string, projectPath = '/w/main', source = 'claude', sessionId = 'S') {
   const res = await SELF.fetch('https://example.com/ingest', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -66,7 +66,7 @@ async function uploadLegacy(token: string, projectPath = '/w/main', source = 'cl
       sessions: [
         {
           source,
-          sessionId: 'S',
+          sessionId,
           inputTokens: 10,
           outputTokens: 30,
           cacheCreationTokens: 0,
@@ -139,5 +139,15 @@ describe('I1 (R45): legacy supersession in either arrival order', () => {
       .bind(dev.userId, `${dev.deviceId}-b`)
       .first<{ n: number }>();
     expect(row?.n).toBe(0);
+  });
+
+  it('supersedes a legacy pi session named in legacyIds', async () => {
+    const { token, userId } = await seedDevice(env);
+    const id = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+    await uploadLegacy(token, '/w/main', 'pi', id);
+    expect(await headline(userId)).toBe(40);
+    await uploadNew(token, 'pi', id);
+    expect(await headline(userId)).toBe(40);
+    expect((await sessionsList(userId)).map((s) => [s.sessionId, s.legacy])).toEqual([[id, false]]);
   });
 });

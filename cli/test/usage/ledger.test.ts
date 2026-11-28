@@ -478,6 +478,7 @@ describe('Ledger', () => {
     const acked = '0123456789abcdef';
     const good = { source: 'claude', path: 0, seq: 0, cursor: [10, 1, 10, ''], acked, buckets: { [key]: [0, 0, 0, 0, 1, 0, 1] } };
     const codexGood = { ...good, source: 'codex', buckets: {}, codexState: initialCodexState() };
+    const piGood = { ...good, source: 'pi', buckets: { [key.replace('claude', 'pi')]: [0, 0, 0, 0, 1, 0, 1] } };
     const pending = { timestampMs: 1e20, model: 'm', speed: 'standard', usage: { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 2 } };
     const compact = ['claude', 0, 0, 10, 1, 10, '', acked, 5, '', 0, null];
     const ledger = (files: unknown, extra: object = {}) =>
@@ -509,6 +510,8 @@ describe('Ledger', () => {
       ['a live claude entry', ledger(good)],
       ['a live codex entry', ledger(codexGood)],
       ['a compact entry', ledger(compact)],
+      ['a live pi entry', ledger(piGood)],
+      ['a live opencode entry', ledger({ ...piGood, source: 'opencode', buckets: { [key.replace('claude', 'opencode')]: [0, 0, 0, 0, 1, 0, 1] } })],
     ])('control: %s loads', (_name, text) => {
       const path = join(dir, 'ledger.json');
       writeFileSync(path, text);

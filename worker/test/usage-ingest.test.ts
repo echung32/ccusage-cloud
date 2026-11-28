@@ -124,7 +124,7 @@ describe('POST /ingest/usage: auth & validation', () => {
     ['an hour past 23', { buckets: [bucket({ hour: '2026-11-28T99' })] }],
     ['a date that does not exist', { buckets: [bucket({ hour: '2026-02-30T10' })] }],
     ['an unknown speed', { buckets: [bucket({ speed: 'warp' })] }],
-    ['an unknown source', { source: 'opencode' }],
+    ['an unknown source', { source: 'gemini' }],
     ['a negative token count', { buckets: [bucket({ output: -1 })] }],
     ['a fractional token count', { buckets: [bucket({ input: 1.5 })] }],
     ['more than 4 legacy ids', { buckets: [bucket({ legacyIds: ['a', 'b', 'c', 'd', 'e'] })] }],

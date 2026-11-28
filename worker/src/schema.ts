@@ -73,7 +73,7 @@ export const UsageBucketSchema = v.object({
 export const UsageFileSchema = v.pipe(
   v.object({
     fileKey: v.pipe(v.string(), v.regex(/^[0-9a-f]{16}$/)),
-    source: v.picklist(['claude', 'codex']),
+    source: v.picklist(['claude', 'codex', 'pi', 'opencode']),
     rev: Count,
     hash: v.pipe(v.string(), v.minLength(1), v.maxLength(64)),
     seg: Count,

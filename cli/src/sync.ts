@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import type { Config } from './config';
 import { fileKeyOf, hashUploaded, Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
-import type { Source, UsageBucket } from './usage/types';
+import { ALL_SOURCES, type Source, type UsageBucket } from './usage/types';
 
 export interface SyncOpts {
   fetchFn?: typeof fetch;
@@ -354,7 +354,7 @@ export async function syncUsage(
   if (opts.rescan) ledger.markPending(ledger.fileIds().map(fileKeyOf));
   // Only now: a file is compacted only once this run's server state confirms it (R32).
   ledger.compactCold(scan.now ?? Date.now());
-  const sources = new Set<Source>(opts.sources ?? ['claude', 'codex']);
+  const sources = new Set<Source>(opts.sources ?? ALL_SOURCES);
   const dirty = ledger.dirtyFiles().filter((f) => sources.has(f.source));
   ledger.markPending(dirty.map((f) => f.fileKey));
   ledger.save(path);

@@ -93,6 +93,35 @@ describe('POST /ingest', () => {
   });
 });
 
+describe('POST /ingest sources', () => {
+  it('accepts opencode and pi as a legacy session source', async () => {
+    const { token, userId } = await seedDevice(env);
+    expect((await post(token, [session({ source: 'opencode', sessionId: 'o1' })])).status).toBe(200);
+    const row = await env.DB.prepare('SELECT source FROM sessions WHERE user_id=? AND session_id=?')
+      .bind(userId, 'o1')
+      .first<{ source: string }>();
+    expect(row?.source).toBe('opencode');
+  });
+});
+
+describe('POST /ingest/usage sources', () => {
+  const file = (source: string) => ({
+    files: [{ fileKey: 'b'.repeat(16), source, rev: 1, hash: 'bbbbbbbbbbbbbbbb', seg: 0, segs: 1, buckets: [] }],
+  });
+  const send = async (token: string, source: string) =>
+    SELF.fetch('https://example.com/ingest/usage', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(file(source)),
+    });
+  it('accepts pi and opencode, rejects an unknown source', async () => {
+    const { token } = await seedDevice(env);
+    expect((await send(token, 'opencode')).status).toBe(200);
+    expect((await send(token, 'pi')).status).toBe(200);
+    expect((await send(token, 'gemini')).status).toBe(400);
+  });
+});
+
 describe('POST /ingest dedup grain', () => {
   it('stores same sessionId under different projectPaths as separate rows', async () => {
     const { token, userId } = await seedDevice(env);

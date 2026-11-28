@@ -3,9 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, type Config } from './config';
 import { tryLock } from './ledger-lock';
 import { ledgerPath } from './usage/ledger';
-import type { Source } from './usage/types';
+import { ALL_SOURCES, type Source } from './usage/types';
 
-const HELP = `ccusage-cloud - sync local Claude Code and Codex usage to a ccusage-cloud server
+const HELP = `ccusage-cloud - sync local Claude Code, Codex, Pi and OpenCode usage to a ccusage-cloud server
 
 Usage:
   ccusage-cloud <command> [options]
@@ -21,7 +21,7 @@ Options:
   --token <token>     Device token (login)
   --code <code>       One-time enroll code (enroll)
   --rescan            Re-read every log and re-upload all usage (sync)
-  --source <source>   Only read and upload claude or codex usage (sync, status)
+  --source <source>   Only read and upload one source: claude, codex, pi or opencode (sync, status)
   --redact-projects   Replace project paths with opaque hashes
   -h, --help          Show this help
 
@@ -32,19 +32,17 @@ Examples:
 
 const BUSY = 'Skipped: another sync is running.';
 
-const SOURCES: readonly Source[] = ['claude', 'codex'];
-
 /**
  * `--source` (R44): an older CLI took it to limit collection and upload to one source, and a
- * scheduled command may still pass it. Omitted means both; anything but claude or codex is an
+ * scheduled command may still pass it. Omitted means every source; anything but claude, codex, pi or opencode is an
  * error, so a device never uploads more than its command asked for.
  */
 function parseSources(value: string | undefined): readonly Source[] | Error {
-  if (value === undefined) return SOURCES;
-  if ((SOURCES as readonly string[]).includes(value)) return [value as Source];
+  if (value === undefined) return ALL_SOURCES;
+  if ((ALL_SOURCES as readonly string[]).includes(value)) return [value as Source];
   return new Error(
-    `Unsupported --source "${value}": this version reads only claude or codex usage. ` +
-      'Use --source claude, --source codex, or omit --source for both.',
+    `Unsupported --source "${value}": this version reads only claude, codex, pi or opencode usage. ` +
+      'Use --source claude, --source codex, --source pi, --source opencode, or omit --source for all.',
   );
 }
 

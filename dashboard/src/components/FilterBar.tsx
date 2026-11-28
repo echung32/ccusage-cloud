@@ -20,6 +20,8 @@ export function FilterBar({
     ...new Set([
       "claude",
       "codex",
+      "pi",
+      "opencode",
       ...sources,
       ...(filters.source ? [filters.source] : []),
     ]),

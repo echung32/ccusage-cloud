@@ -153,7 +153,8 @@ describe("SessionsTable", () => {
       ["", "All sources"],
       ["claude", "Claude Code"],
       ["codex", "Codex"],
-      ["opencode", "opencode"],
+      ["pi", "Pi"],
+      ["opencode", "OpenCode"],
     ]);
   });
 

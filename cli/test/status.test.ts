@@ -90,4 +90,23 @@ describe('status command', () => {
     expect(await run(['status'])).toBe(1);
     expect(output(err)).toMatch(/^Status failed: /);
   });
+
+  describe('--source', () => {
+    it.each(['pi', 'opencode', 'claude', 'codex'])('accepts %s', async (name) => {
+      vi.stubGlobal('fetch', vi.fn());
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(await run(['status', '--source', name])).toBe(0);
+      expect(output(err)).not.toContain('Unsupported --source');
+    });
+
+    it('rejects an unknown source and lists the four', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(await run(['status', '--source', 'gemini'])).not.toBe(0);
+      const out = output(err);
+      expect(out).toContain('Unsupported --source "gemini"');
+      expect(out).toContain('claude, codex, pi or opencode');
+    });
+  });
 });
