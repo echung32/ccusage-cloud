@@ -165,6 +165,30 @@ describe("Breakdown", () => {
     expect(bodyRows()).toHaveLength(2);
   });
 
+  it("keeps a column for a provider in the summary with no series points", () => {
+    render(
+      <Harness
+        initialTab="day"
+        data={usage({
+          resolution: "hour",
+          // A legacy source can appear in the summary while the hourly series has only new usage.
+          providers: [
+            { source: "claude-code", sessions: 2, tokens: 0, costUsd: 3 },
+            { source: "claude", sessions: 1, tokens: 10, costUsd: 1 },
+          ],
+          series: [
+            { period: "2026-11-28T15", source: "claude", tokens: 10, costUsd: 1 },
+            { period: "2026-11-28T15", source: "codex", tokens: 5, costUsd: 0.5 },
+          ],
+        })}
+        periods={["2026-11-28T15"]}
+      />,
+    );
+    // claude in both, codex only in the series, claude-code only in the summary.
+    expect(headers()).toEqual(["Hour", "Claude Code", "Codex", "claude-code", "Total", "Tokens"]);
+    expect(cells(bodyRows()[0]!).slice(1)).toEqual(["$1.00", "$0.50", "$0.00", "$1.50", "15"]);
+  });
+
   it("pages the Day table 60 rows at a time", async () => {
     const periods = Array.from({ length: 130 }, (_, index) =>
       new Date(Date.UTC(2026, 0, 1) + index * 86_400_000).toISOString().slice(0, 10),

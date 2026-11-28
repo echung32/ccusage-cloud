@@ -173,7 +173,11 @@ function DayTable({
 }) {
   const [shown, setShown] = useState(DAY_PAGE);
   const series = weekly ? foldWeekly(data.series) : data.series;
-  const providers = [...new Set(series.map((point) => point.source))].sort(compareProviders);
+  // Every provider in the response gets a column: a summary-only one (legacy usage outside the
+  // hourly series) shows zeros rather than vanishing. Amounts still come from the series.
+  const providers = [
+    ...new Set([...data.providers.map((provider) => provider.source), ...series.map((point) => point.source)]),
+  ].sort(compareProviders);
 
   const byPeriod = new Map<string, DayRow>();
   for (const period of periods) byPeriod.set(period, { period, costs: new Map(), costUsd: 0, tokens: 0 });

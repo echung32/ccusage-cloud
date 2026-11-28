@@ -29,7 +29,7 @@ function legend(name: string): string[] {
 }
 
 describe("ShareBar", () => {
-  it("draws one segment per nonzero value, flexed by value, titled with label, value and share", () => {
+  it("draws one segment per nonzero value, flexed by its share, titled with label, value and share", () => {
     const { container } = render(
       <ShareBar
         title="Split"
@@ -46,10 +46,20 @@ describe("ShareBar", () => {
       "Alpha · $3.00 · 75.0%",
       "Beta · $1.00 · 25.0%",
     ]);
-    expect(segments[0]!.getAttribute("style")).toContain("flex: 3 1 0");
-    expect(segments[1]!.getAttribute("style")).toContain("flex: 1 1 0");
+    expect(segments[0]!.getAttribute("style")).toContain("flex: 0.75 1 0");
+    expect(segments[1]!.getAttribute("style")).toContain("flex: 0.25 1 0");
     expect(segments[0]!.style.backgroundColor).toBe("red");
     expect(legend("Split")).toEqual(["Alpha $3.00, 75.0%", "Beta $1.00, 25.0%"]);
+  });
+
+  it("fills the whole track for a sub-dollar total: grow factors sum to 1", () => {
+    const { container } = render(
+      <ShareBar title="Split" format={formatUsd} segments={[{ label: "Only", value: 0.25, shade: "red" }]} />,
+    );
+    const segment = container.querySelector<HTMLElement>(".usage-share-segment")!;
+    // A grow factor of 0.25 would leave three quarters of the track empty.
+    expect(segment.getAttribute("style")).toContain("flex: 1 1 0");
+    expect(segment.title).toBe("Only · $0.25 · 100.0%");
   });
 
   it("renders nothing when every value is zero", () => {
@@ -138,6 +148,26 @@ describe("UsageShareBars", () => {
       "Output",
       "Other",
     ]);
+  });
+
+  it("shows cost-only legacy usage as Other in Cost mode, with no tokens", () => {
+    render(
+      <UsageShareBars
+        totals={totals({
+          processed: 0,
+          input: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 0,
+          costUsd: 2,
+          costByType: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, other: 2 },
+          costBySpeed: { standard: 2, fast: 0, ultrafast: 0 },
+        })}
+        mode="cost"
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "Cost by type" })).toBeInTheDocument();
+    expect(legend("Cost by type")).toEqual(["Other $2.00, 100.0%"]);
   });
 
   it("renders nothing without processed tokens", () => {

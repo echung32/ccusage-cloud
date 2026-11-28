@@ -23,7 +23,7 @@ const MODE_OPTIONS: { value: UsageMode; label: string; key: string }[] = [
 ];
 
 const isMac =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
 
 function rangeShortcut(index: number): string {
   return isMac ? `⌘⇧${index + 1}` : `Ctrl+Shift+${index + 1}`;

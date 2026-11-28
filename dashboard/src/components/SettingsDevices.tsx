@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type SubmitEvent } from "react";
 import {
   getMe,
   createDevice,
@@ -54,7 +54,7 @@ export function SettingsDevices() {
       setPending(false);
     }
   }
-  function add(e: FormEvent) {
+  function add(e: SubmitEvent) {
     e.preventDefault();
     if (!label.trim()) return;
     void perform(async () => {
@@ -64,7 +64,7 @@ export function SettingsDevices() {
       await refresh();
     });
   }
-  function rename(e: FormEvent) {
+  function rename(e: SubmitEvent) {
     e.preventDefault();
     if (!editing || !editLabel.trim()) return;
     void perform(async () => {

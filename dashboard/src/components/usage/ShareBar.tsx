@@ -15,6 +15,10 @@ export interface ShareSegment {
 }
 
 /** A split of one total: an 8px bar of proportional segments over a legend. Nothing when empty. */
+function hasShare(segments: readonly ShareSegment[]): boolean {
+  return segments.some((segment) => segment.value > 0);
+}
+
 export function ShareBar({
   title,
   segments,
@@ -43,7 +47,8 @@ export function ShareBar({
             key={segment.label}
             className="usage-share-segment"
             title={`${segment.label} · ${format(segment.value)} · ${formatPercent(segment.value / total)}`}
-            style={{ flex: `${segment.value} 1 0`, backgroundColor: segment.shade }}
+            // Shares, not raw amounts: grow factors summing below 1 would leave the track part empty.
+            style={{ flex: `${segment.value / total} 1 0`, backgroundColor: segment.shade }}
           />
         ))}
       </div>
@@ -114,16 +119,20 @@ export function UsageShareBars({
   mode: UsageMode;
   className?: string;
 }) {
-  if (totals.processed <= 0) return null;
+  // Each bar stands on its own total: legacy usage can carry a cost with no token counts.
+  const tokenTypes = tokenTypeSegments(totals);
+  const costTypes = costTypeSegments(totals);
   const { fast, ultrafast } = totals.costBySpeed;
+  const showSpeed = fast + ultrafast > 0;
+  if (mode === "tokens" ? !hasShare(tokenTypes) : !hasShare(costTypes) && !showSpeed) return null;
   return (
     <section className={`usage-shares ${className}`} aria-label="Usage by type">
       {mode === "tokens" ? (
-        <ShareBar title="Tokens by type" segments={tokenTypeSegments(totals)} format={formatTokens} />
+        <ShareBar title="Tokens by type" segments={tokenTypes} format={formatTokens} />
       ) : (
         <>
-          <ShareBar title="Cost by type" segments={costTypeSegments(totals)} format={formatUsd} />
-          {fast + ultrafast > 0 ? (
+          <ShareBar title="Cost by type" segments={costTypes} format={formatUsd} />
+          {showSpeed ? (
             <ShareBar
               title="Cost by speed"
               segments={speedCostSegments(totals)}
