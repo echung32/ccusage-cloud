@@ -293,6 +293,12 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): { filesRead: number;
 
 ### Task 5: Sync rewrite and CLI surface; remove ccusage
 
+> **Amendment R8 (overrides the text below where they conflict).** The server mirrors each source file's contribution. The ledger exposes dirty **files**, not dirty buckets: `dirtyFiles(): { fileKey: string; source; buckets: UsageBucket[] }[]` and `markClean(fileKeys)`. `fileKey` is the first 16 hex characters of sha256(fileId).
+> - The upload body is `{ files: Array<{ fileKey, source, buckets: Array<{hour, sessionId, model, speed, projectPath, input, cacheRead, cacheWrite5m, cacheWrite1h, output, reasoning, requests, legacyIds}> }> }`. Each file always carries its complete current bucket set.
+> - Chunk by files: `chunkSize` = max buckets per request (default 500). A file is never split across requests, and a single file with more buckets than `chunkSize` goes alone.
+> - Rewrite the tests below in those terms. "Partial failure converges" compares the final per-file server map.
+
+
 **Files:**
 - Modify: `cli/src/sync.ts` (rewrite), `cli/src/index.ts`, `cli/src/config.ts`, `cli/src/enroll.ts`, `cli/src/redact.ts`, `cli/package.json` (`"engines": {"node": ">=22.15"}`)
 - Delete: `cli/src/{ccusage,daily,sources,model-breakdowns,types,state}.ts`, their tests, and `cli/fixtures/*`
@@ -328,6 +334,17 @@ export async function syncUsage(cfg: Config, opts?: SyncOpts): Promise<{ uploade
 - [ ] **Step 6: Commit** `feat(cli)!: replace ccusage with built-in Claude/Codex reader`.
 
 ### Task 6: Worker storage and `POST /ingest/usage`
+
+> **Amendment R8 (overrides the text below where they conflict).**
+> - `usage_hourly` gains `file_key TEXT NOT NULL`, and the primary key becomes `(user_id, device_id, file_key, hour, session_id, model, speed, project_path)`. Add `CREATE INDEX idx_usage_hourly_file ON usage_hourly(user_id, device_id, file_key)`.
+> - The ingest body is `{ files: [{ fileKey (16 hex), source, buckets: [...] }] }`, capped at 500 buckets total per request.
+> - `replaceFiles(db, userId, deviceId, files)` runs as one `db.batch` with exactly three statements:
+>   1. `DELETE FROM usage_hourly WHERE user_id=? AND device_id=? AND file_key IN (SELECT json_extract(value,'$.fileKey') FROM json_each(?))`
+>   2. `INSERT … SELECT … FROM json_each(?)`, over the flattened buckets
+>   3. the legacy supersede `UPDATE`
+> - A file posted with `buckets: []` deletes that file's rows.
+> - The test "upserts with absolute values" becomes "replaces a file's rows": posting a file with buckets {h1, h2} and then with {h2} leaves only h2. Add a test that two different files with the same bucket key both count.
+
 
 **Files:**
 - Create: `worker/migrations/0004_usage_hourly.sql`, `worker/src/usage_ingest.ts`
