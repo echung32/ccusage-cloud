@@ -23,6 +23,11 @@ export function codexRoots(env: NodeJS.ProcessEnv = process.env, home = homedir(
   return [join(base, 'sessions'), join(base, 'archived_sessions')];
 }
 
+export function piRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()): string[] {
+  const configured = env.PI_CODING_AGENT_DIR?.trim();
+  return [join(configured || join(home, '.pi', 'agent'), 'sessions')];
+}
+
 function walk(dir: string, exts: string[], out: string[], failed: string[] | undefined): void {
   let entries;
   try {
