@@ -101,6 +101,7 @@ describe('pi paths', () => {
   it('piRoots', () => {
     expect(piRoots({ PI_CODING_AGENT_DIR: '/p' }, '/h')).toEqual([join('/p', 'sessions')]);
     expect(piRoots({ PI_CODING_AGENT_DIR: '  ' }, '/h')).toEqual([join('/h', '.pi', 'agent', 'sessions')]);
+    expect(piRoots({ PI_CODING_AGENT_DIR: '/tmp/pi ' }, '/h')).toEqual([join('/tmp/pi ', 'sessions')]);
     expect(piRoots({}, '/h')).toEqual([join('/h', '.pi', 'agent', 'sessions')]);
   });
   it('legacyIdsFor pi', () => {

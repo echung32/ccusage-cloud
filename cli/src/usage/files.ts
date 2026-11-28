@@ -24,8 +24,10 @@ export function codexRoots(env: NodeJS.ProcessEnv = process.env, home = homedir(
 }
 
 export function piRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()): string[] {
-  const configured = env.PI_CODING_AGENT_DIR?.trim();
-  return [join(configured || join(home, '.pi', 'agent'), 'sessions')];
+  const configured = env.PI_CODING_AGENT_DIR;
+  // Trim only to detect a blank value; a real path keeps its exact spelling.
+  const base = configured && configured.trim() !== '' ? configured : join(home, '.pi', 'agent');
+  return [join(base, 'sessions')];
 }
 
 function walk(dir: string, exts: string[], out: string[], failed: string[] | undefined): void {
