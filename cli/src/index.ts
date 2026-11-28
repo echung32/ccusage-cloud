@@ -20,7 +20,7 @@ Options:
   --server <url>      Server URL (login, enroll)
   --token <token>     Device token (login)
   --code <code>       One-time enroll code (enroll)
-  --rescan            Rebuild the local ledger from the logs and re-upload all usage (sync)
+  --rescan            Re-read every log and re-upload all usage (sync)
   --source <source>   Only read and upload claude or codex usage (sync, status)
   --redact-projects   Replace project paths with opaque hashes
   -h, --help          Show this help

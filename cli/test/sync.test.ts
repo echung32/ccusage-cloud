@@ -130,6 +130,14 @@ describe('syncUsage', () => {
     expect(Ledger.load(fresh).fileIds().every((id) => id.startsWith('codex:'))).toBe(true);
   });
 
+  it('R33: the simulated server rejects an equal rev with another segs, as the worker does', () => {
+    const server = new SimServer();
+    const file = (segs: number): WireFile => ({ fileKey: 'f'.repeat(16), source: 'claude', rev: 5, hash: 'h', seg: 0, segs, buckets: [] });
+    expect(server.apply({ files: [file(2)] }).files[0]!.accepted).toBe(true);
+    expect(server.apply({ files: [file(1)] }).files[0]!.accepted).toBe(false);
+    expect(server.fileState('f'.repeat(16))).toMatchObject({ rev: 5, complete: false });
+  });
+
   it('chunks', async () => {
     writeFiles(12, 100);
     const rec = recordingFetch();
@@ -488,7 +496,8 @@ describe('syncUsage', () => {
       expect(res).toMatchObject({ chunks: 1, rejected: 0 });
       expect(rec.bodies[1]!.files).toEqual([expect.objectContaining({ fileKey: key, buckets: [] })]);
       expect(rec.server.rowsOf(key)).toEqual([]);
-      expect(Ledger.load(ledgerPath).stats()).toMatchObject({ files: 1, buckets: 0 }); // not compacted yet: confirmed next run
+      expect(Ledger.load(ledgerPath).stats()).toMatchObject({ files: 1, buckets: 0 });
+      expect(Ledger.load(ledgerPath).file(path)?.buckets).toEqual({}); // not compacted yet: confirmed next run
 
       await syncUsage(cfg, opts(rec.fetchFn));
       expect(rec.bodies).toHaveLength(2);

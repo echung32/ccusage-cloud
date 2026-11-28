@@ -92,7 +92,7 @@ Each sync reads only what was appended since the last one, tracked in a local le
 
 | Flag | Description |
 |---|---|
-| `--rescan` | Discard the ledger and rebuild it from the local logs, re-uploading all usage. Already-uploaded buckets are overwritten with the same or corrected values; usage whose log files were deleted locally stays on the server untouched |
+| `--rescan` | Re-read every local log from the start and re-upload all usage, keeping the ledger (which files were seen, in what order, and which deleted files the server still holds). Already-uploaded buckets are overwritten with the same or corrected values; usage whose log files were deleted locally stays on the server untouched |
 | `--source claude\|codex` | Read and upload only that tool's usage (also on `status`). Without it, both are synced. Any other value (an earlier CLI accepted more) exits with an error before anything is uploaded |
 | `--redact-projects` | Override the persisted setting for this run (SHA-256 project paths) |
 
@@ -186,7 +186,7 @@ Every `sync` sends only hourly usage totals to your private Worker. Each bucket 
 | Speed | `standard`, `fast` or `ultrafast` (the service tier) |
 | Source name | `claude` or `codex` |
 | Session ID | The tool's session identifier, plus the ids an earlier ccusage-based sync used for it, so the Worker can replace that older copy |
-| `projectPath` | The working directory of the session — **see below** |
+| `projectPath` | The session's working directory, encoded the way Claude Code names its project folders — **see below** |
 
 The CLI also sends, per log file, an opaque key, a revision number and a hash of its buckets, so the Worker can mirror each file exactly. Cost is not sent; the Worker computes it from public list prices.
 
@@ -194,9 +194,9 @@ The CLI also sends, per log file, an opaque key, a revision number and a hash of
 
 ### `projectPath` and `--redact-projects`
 
-By default `projectPath` is sent as plain text (e.g. `/home/you/myproject`).
+By default `projectPath` is sent as plain text, encoded the way Claude Code names its project folders: every character other than a letter or digit becomes `-` (so `/home/you/my_project` is sent as `-home-you-my-project`), and Codex sessions are encoded the same way so both tools group together.
 
-Pass `--redact-projects` on `login` to persist the setting, or on any `sync`/`status` invocation to apply it for that run. When enabled, each `projectPath` is replaced with its **SHA-256 hex digest** before it leaves the device. The digest is deterministic, so the dashboard can still group sessions by project without knowing the actual path; only you can reverse it by hashing the path locally.
+Pass `--redact-projects` on `login` to persist the setting, or on any `sync`/`status` invocation to apply it for that run. When enabled, each `projectPath` is replaced with the **SHA-256 hex digest** of that encoded path before it leaves the device. The digest is deterministic, so the dashboard can still group sessions by project without knowing the actual path; only you can reverse it by hashing the encoded path locally.
 
 The setting is stored in `~/.config/ccusage-cloud/config.json` so scheduled `sync` runs respect it without extra flags.
 

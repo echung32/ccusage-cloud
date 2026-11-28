@@ -14,11 +14,12 @@ export interface ShareSegment {
   shade: string;
 }
 
-/** A split of one total: an 8px bar of proportional segments over a legend. Nothing when empty. */
+/** Whether any segment has a positive value, i.e. a ShareBar of them renders. */
 function hasShare(segments: readonly ShareSegment[]): boolean {
   return segments.some((segment) => segment.value > 0);
 }
 
+/** A split of one total: an 8px bar of proportional segments over a legend. Nothing when empty. */
 export function ShareBar({
   title,
   segments,

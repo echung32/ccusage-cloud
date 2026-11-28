@@ -39,7 +39,7 @@ export interface UsageBucket {
   legacyIds: string[];
 }
 
-export const ZERO_TOTALS: TokenTotals = Object.freeze({
+export const ZERO_TOTALS: Readonly<TokenTotals> = Object.freeze({
   input: 0,
   cacheRead: 0,
   cacheWrite5m: 0,

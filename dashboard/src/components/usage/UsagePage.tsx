@@ -81,8 +81,9 @@ function UsageContent({ me }: { me: Me | null }) {
 }
 
 /**
- * Every source seen in a response so far, plus any selected ones: a filtered response lists only
- * the selected providers, and the menu must still offer the others.
+ * Every source seen in a response so far (in its providers or its series, where legacy daily usage
+ * can add a source with no provider summary), plus any selected ones: a filtered response lists
+ * only the selected providers, and the menu must still offer the others.
  */
 function useKnownProviders(data: UsageResponse | null, selected: readonly string[]): string[] {
   const [seen, setSeen] = useState<readonly string[]>([]);
@@ -91,6 +92,7 @@ function useKnownProviders(data: UsageResponse | null, selected: readonly string
     setSeen((previous) => {
       const next = new Set(previous);
       for (const provider of data.providers) next.add(provider.source);
+      for (const point of data.series) next.add(point.source);
       return next.size === previous.length ? previous : [...next];
     });
   }, [data]);

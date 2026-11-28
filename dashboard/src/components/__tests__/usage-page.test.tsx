@@ -215,6 +215,22 @@ describe("UsagePage", () => {
     expect(document.querySelectorAll("path[data-area]")).toHaveLength(1);
   });
 
+  it("offers a provider seen only in the series (legacy daily usage) in the provider menu", async () => {
+    const body = usage({
+      providers: [{ source: "claude", sessions: 1, tokens: 10, costUsd: 1 }],
+      series: [
+        { period: "2026-11-27", source: "claude", tokens: 10, costUsd: 1 },
+        { period: "2026-11-27", source: "gemini", tokens: 500, costUsd: 2 },
+      ],
+    });
+    vi.stubGlobal("fetch", api(body));
+    render(<UsagePage />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Daily cost" })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /All providers/ }));
+    const items = screen.getAllByRole("menuitemcheckbox").map((item) => item.textContent);
+    expect(items).toEqual(["All providers", "Claude Code", "gemini"]);
+  });
+
   it("shows the empty state only when both providers and series are empty", async () => {
     vi.stubGlobal("fetch", api(usage({ providers: [], series: [] })));
     render(<UsagePage />);
@@ -460,6 +476,10 @@ describe("UsagePage", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(hero()).toHaveTextContent("$5,369.33"));
+    // The usage renders while the account is still being checked; its devices only once it is known.
+    await userEvent.click(screen.getByRole("button", { name: /All devices/ }));
+    expect(await screen.findByRole("menuitemcheckbox", { name: "laptop" })).toBeInTheDocument();
+    expect(f.mock.calls.filter(([url]) => String(url).startsWith("/api/me"))).toHaveLength(2);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

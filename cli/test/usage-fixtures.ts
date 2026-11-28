@@ -112,7 +112,7 @@ const wireKey = (b: WireBucket) => [b.hour, b.sessionId, b.model, b.speed, b.pro
 /**
  * What the server holds under R31/R32: per file, its rows tagged with the rev that wrote them, the
  * latest rev with its hash and segment count, and the (rev, seg) segments received.
- * - `rev` < stored, or `rev` == stored with another hash: rejected, nothing touched.
+ * - `rev` < stored, or `rev` == stored with another hash or segs (R32, R33): rejected, nothing touched.
  * - Otherwise: rows and segments of an older rev are deleted, this segment's rows are upserted at
  *   its rev, and the file's rev, hash and segs are set. A same-rev duplicate deletes nothing.
  */
@@ -125,8 +125,8 @@ export class SimServer {
     return {
       files: body.files.map((f) => {
         const stored = this.files.get(f.fileKey);
-        // A lower rev, or the same rev from another run with another set (R32), is rejected.
-        if (stored && (f.rev < stored.rev || (f.rev === stored.rev && f.hash !== stored.hash))) {
+        // A lower rev, or the same rev from another run with another set (R32) or split (R33), is rejected.
+        if (stored && (f.rev < stored.rev || (f.rev === stored.rev && (f.hash !== stored.hash || f.segs !== stored.segs)))) {
           return { fileKey: f.fileKey, seg: f.seg, accepted: false };
         }
         const rows = this.rows.get(f.fileKey) ?? new Map<string, { rev: number; bucket: WireBucket }>();
