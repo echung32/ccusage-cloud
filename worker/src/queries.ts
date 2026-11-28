@@ -113,8 +113,8 @@ function parseModels(json: string | null): string[] {
 
 /**
  * A timestamp as the sort key: UTC `YYYY-MM-DDTHH:MM:SS.sssZ`, or '' when absent or unparseable.
- * Applied to legacy `last_activity` and to the cursor's timestamp alike, so a cursor issued before
- * the union (holding a raw `…Z` or `…+09:00` value) continues at the same instant.
+ * Applied to legacy `last_activity` and to a five-key cursor's timestamp alike, so a cursor issued
+ * before the union (holding a raw `…Z` or `…+09:00` value) continues at the same instant.
  */
 const sortKey = (expr: string) => `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ${expr}), '')`;
 
@@ -122,7 +122,9 @@ const sortKey = (expr: string) => `COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ${exp
 function afterCursor(b: Binds, cursor: string | null): string {
   const c = cursor === null ? null : decodeCursor(cursor);
   if (c === null) return "1";
-  const at = sortKey(b.add(c.lastActivity));
+  // A six-key cursor holds the exact sort key and compares verbatim; a five-key cursor predates
+  // the union and may hold a raw stored timestamp, so it gets the sort-key normalization.
+  const at = c.legacy === undefined ? sortKey(b.add(c.lastActivity)) : b.add(c.lastActivity);
   const src = b.add(c.source);
   const id = b.add(c.sessionId);
   const dev = b.add(c.deviceId);

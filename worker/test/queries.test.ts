@@ -139,6 +139,16 @@ describe('sessionsPage: new and legacy', () => {
     expect(pages.flat().map((s) => s.legacy).sort()).toEqual([false, true]);
   });
 
+  it('continues a current cursor from its exact sort key, even an odd stored hour', async () => {
+    const { userId, deviceId } = await owner();
+    // Stored before ingest validated hours; its key isn't a parseable timestamp.
+    await bucket(userId, deviceId, { sessionId: 'odd', hour: '2026-11-28T99', output: 1 });
+    await bucket(userId, deviceId, { sessionId: 'n', hour: '2026-11-28T10', output: 1 });
+    await seedSession(env, { userId, deviceId, sessionId: 'l', lastActivity: '2026-11-27T00:00:00.000Z' });
+    const pages = await allPages(userId, 1);
+    expect(pages.map((p) => p.map((s) => s.sessionId))).toEqual([['odd'], ['n'], ['l']]);
+  });
+
   it('pages through non-ASCII project paths', async () => {
     const { userId, deviceId } = await owner();
     await bucket(userId, deviceId, { sessionId: 'u1', hour: '2026-09-10T10', projectPath: '/東京', output: 1 });

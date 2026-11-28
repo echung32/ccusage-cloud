@@ -120,6 +120,8 @@ describe('POST /ingest/usage: auth & validation', () => {
 
   it.each([
     ['an invalid hour', { buckets: [bucket({ hour: '2026-07-01 00' })] }],
+    ['an hour past 23', { buckets: [bucket({ hour: '2026-11-28T99' })] }],
+    ['a date that does not exist', { buckets: [bucket({ hour: '2026-02-30T10' })] }],
     ['an unknown speed', { buckets: [bucket({ speed: 'warp' })] }],
     ['an unknown source', { source: 'opencode' }],
     ['a negative token count', { buckets: [bucket({ output: -1 })] }],

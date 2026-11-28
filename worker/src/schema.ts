@@ -45,7 +45,15 @@ export const MAX_USAGE_BUCKETS = 500;
 const Count = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
 
 export const UsageBucketSchema = v.object({
-  hour: v.pipe(v.string(), v.regex(/^\d{4}-\d{2}-\d{2}T\d{2}$/)),
+  // A real UTC hour: the shape, then a round trip through Date (rejects T99 and Feb 30).
+  hour: v.pipe(
+    v.string(),
+    v.regex(/^\d{4}-\d{2}-\d{2}T\d{2}$/),
+    v.check((h) => {
+      const ms = Date.parse(`${h}:00:00.000Z`);
+      return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 13) === h;
+    }, 'hour must be a real UTC hour'),
+  ),
   sessionId: v.string(),
   model: v.string(),
   speed: v.picklist(['standard', 'fast', 'ultrafast']),
