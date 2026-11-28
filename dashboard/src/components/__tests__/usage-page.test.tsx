@@ -257,6 +257,17 @@ describe("UsagePage", () => {
     await userEvent.tab();
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Shift+Tab lands back on the trigger: the menu closes, and ArrowDown re-enters it.
+    act(() => trigger.focus());
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitemcheckbox", { name: "All devices" })).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitemcheckbox", { name: "All devices" })).toHaveFocus();
   });
 
   it("adds the unpriced note when some tokens are unpriced", async () => {

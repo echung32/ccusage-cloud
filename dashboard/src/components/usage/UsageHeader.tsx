@@ -2,6 +2,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
@@ -130,6 +131,8 @@ function CheckboxMenu({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  /** Set by Tab inside the menu; the menu closes once focus has left it. */
+  const tabbingRef = useRef(false);
   const all = selected.length === 0;
 
   const items = () =>
@@ -137,6 +140,7 @@ function CheckboxMenu({
 
   // Opening moves focus to the first choice.
   useEffect(() => {
+    tabbingRef.current = false;
     if (open) items()[0]?.focus();
   }, [open]);
 
@@ -166,8 +170,24 @@ function CheckboxMenu({
     };
   }, [open]);
 
+  /**
+   * Tab in either direction closes the menu once focus has moved natively. Shift+Tab lands on
+   * the trigger, inside the wrapper, so the focus-exit listener alone would leave it open.
+   * Closing during keydown would remove the focused item before the browser moves focus.
+   */
+  const onMenuBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
+    if (!tabbingRef.current) return;
+    if (menuRef.current?.contains(event.relatedTarget as Node | null)) return;
+    tabbingRef.current = false;
+    setOpen(false);
+  };
+
   /** Arrow keys move between choices, wrapping; Home and End jump to the ends. */
   const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      tabbingRef.current = true;
+      return;
+    }
     const list = items();
     if (list.length === 0) return;
     const current = list.indexOf(document.activeElement as HTMLElement);
@@ -223,6 +243,7 @@ function CheckboxMenu({
           role="menu"
           aria-label={allLabel}
           onKeyDown={onMenuKeyDown}
+          onBlur={onMenuBlur}
         >
           <button
             type="button"

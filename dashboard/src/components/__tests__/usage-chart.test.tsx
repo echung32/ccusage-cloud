@@ -93,6 +93,26 @@ describe("UsageChart", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
+  it("does not re-render or rebuild the period key while the pointer stays in one period", () => {
+    const periods = [...PERIODS];
+    const join = vi.spyOn(periods, "join");
+    const { container } = render(
+      <UsageChart series={SERIES} periods={periods} mode="cost" resolution="day" weekly={false} />,
+    );
+    const plot = container.querySelector<HTMLElement>(".usage-chart-plot")!;
+    vi.spyOn(plot, "getBoundingClientRect").mockReturnValue({
+      left: 0, top: 0, right: 300, bottom: 224, width: 300, height: 224, x: 0, y: 0, toJSON: () => ({}),
+    });
+    fireEvent.mouseMove(plot, { clientX: 290, clientY: 20 });
+    const setProperty = vi.spyOn(plot.style, "setProperty");
+    // Each move positions the tooltip itself (two properties); a re-render would add two more.
+    fireEvent.mouseMove(plot, { clientX: 295, clientY: 30 });
+    fireEvent.mouseMove(plot, { clientX: 299, clientY: 40 });
+    expect(setProperty).toHaveBeenCalledTimes(4);
+    expect(join).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("line[data-crosshair]")).toHaveAttribute("x1", "960");
+  });
+
   it("drops the hover when the periods change under a still pointer", () => {
     const many = Array.from({ length: 90 }, (_, i) =>
       new Date(Date.UTC(2026, 7, 31 + i)).toISOString().slice(0, 10),

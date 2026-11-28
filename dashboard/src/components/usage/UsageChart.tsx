@@ -1,7 +1,15 @@
 // Ported from pingdotgg/t3code apps/web/src/components/usage/UsageProviderChart.tsx@d0717f7 (MIT, Copyright (c) T3 Tools Inc.)
 // Plain TypeScript: providers are the series' sources, and the series is `/api/usage`'s sparse one.
 
-import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { formatDayShort, formatHourShort, formatTokens, formatUsd } from "@/lib/usageFormat";
 import { foldWeekly, type SeriesPoint } from "@/lib/usageRange";
 import type { Resolution } from "@/lib/types";
@@ -241,7 +249,7 @@ function UsageChartPlot({
 }) {
   // The hover belongs to the period list it was measured on: a new range (say, by shortcut,
   // with the pointer still) invalidates it rather than reusing its index at a new spacing.
-  const periodsKey = periods.join("|");
+  const periodsKey = useMemo(() => periods.join("|"), [periods]);
   const [hover, setHover] = useState<{ index: number; periodsKey: string } | null>(null);
   const hoverIndex =
     hover !== null && hover.periodsKey === periodsKey && hover.index < periods.length
@@ -292,7 +300,13 @@ function UsageChartPlot({
     const index = Math.round(fraction * (periods.length - 1));
     hoverPositionRef.current = { x: localX, y: localY };
     positionTooltip();
-    setHover({ index: Math.min(periods.length - 1, Math.max(0, index)), periodsKey });
+    const clamped = Math.min(periods.length - 1, Math.max(0, index));
+    // Moving within one period keeps the same state object, so React skips the re-render.
+    setHover((previous) =>
+      previous !== null && previous.index === clamped && previous.periodsKey === periodsKey
+        ? previous
+        : { index: clamped, periodsKey },
+    );
   };
 
   const hoveredPeriod = hoverIndex === null ? undefined : periods[hoverIndex];
