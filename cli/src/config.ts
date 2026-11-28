@@ -9,9 +9,13 @@ export interface Config {
   redactProjects?: boolean;
 }
 
-export function configPath(): string {
+export function configDir(): string {
   const base = process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config');
-  return join(base, 'ccusage-cloud', 'config.json');
+  return join(base, 'ccusage-cloud');
+}
+
+export function configPath(): string {
+  return join(configDir(), 'config.json');
 }
 
 export function loadConfig(path = configPath()): Config | null {

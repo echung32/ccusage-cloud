@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { redactProjects } from '../src/redact';
+import { redactPath, redactProjects } from '../src/redact';
 import type { TaggedSession } from '../src/types';
 
 const base: TaggedSession = {
@@ -24,5 +24,13 @@ describe('redactProjects', () => {
     const input = [{ ...base }] as TaggedSession[];
     redactProjects(input);
     expect(input[0].projectPath).toBe('/work/secret-client');
+  });
+});
+
+describe('redactPath', () => {
+  it('is the same sha256 hex redactProjects uses', () => {
+    const [a] = redactProjects([{ ...base, projectPath: '-work-secret' } as TaggedSession]);
+    expect(redactPath('-work-secret')).toBe(a!.projectPath);
+    expect(redactPath('-work-secret')).toMatch(/^[0-9a-f]{64}$/);
   });
 });
