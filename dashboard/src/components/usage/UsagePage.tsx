@@ -7,7 +7,9 @@ import { AuthGuard, DeniedState, returnedFromGateway } from "../AuthGuard";
 import { EmptyState, ErrorState, LoadingState } from "../ui";
 import { UsageChart } from "./UsageChart";
 import { UsageHeader } from "./UsageHeader";
-import { useUsage, type UsageMode, type UsageView } from "./useUsage";
+import { Breakdown } from "./Breakdown";
+import { UsageShareBars } from "./ShareBar";
+import { useUsage, type UsageBreakdown, type UsageMode, type UsageView } from "./useUsage";
 import { ProviderDot, ProviderGlyph, compareProviders, providerLabel } from "./usageProviders";
 
 const COUNT = new Intl.NumberFormat("en-US");
@@ -51,7 +53,16 @@ function UsageContent({ me }: { me: Me | null }) {
       />
     );
   } else {
-    body = <UsageBody data={data} view={view} mode={state.mode} loading={loading} />;
+    body = (
+      <UsageBody
+        data={data}
+        view={view}
+        mode={state.mode}
+        breakdown={state.breakdown}
+        onBreakdownChange={(breakdown) => setState({ breakdown })}
+        loading={loading}
+      />
+    );
   }
 
   return (
@@ -90,11 +101,15 @@ function UsageBody({
   data,
   view,
   mode,
+  breakdown,
+  onBreakdownChange,
   loading,
 }: {
   data: UsageResponse;
   view: UsageView;
   mode: UsageMode;
+  breakdown: UsageBreakdown;
+  onBreakdownChange: (breakdown: UsageBreakdown) => void;
   loading: boolean;
 }) {
   const weekly = isWeekly(data.series, view.range, view.now);
@@ -118,8 +133,42 @@ function UsageBody({
           />
         </div>
       </section>
-      {/* Task 12: the Totals row, the share bars and the Breakdown render here. */}
+      <UsageTotalsRow data={data} figure={figure} />
+      <UsageShareBars totals={data.totals} mode={mode} className={figure} />
+      <Breakdown
+        data={data}
+        periods={periods}
+        weekly={weekly}
+        mode={mode}
+        figure={figure}
+        tab={breakdown}
+        onTabChange={onBreakdownChange}
+      />
     </div>
+  );
+}
+
+function UsageTotalsRow({ data, figure }: { data: UsageResponse; figure: string }) {
+  const { totals } = data;
+  const metrics = [
+    ["Processed tokens", formatTokens(totals.processed)],
+    ["Cached input", formatTokens(totals.cacheRead)],
+    ["Uncached input", formatTokens(totals.input)],
+    ["Output", formatTokens(totals.output)],
+    ["Cache savings", formatUsd(totals.cacheSavingsUsd)],
+  ] as const;
+  return (
+    <section className="usage-totals" aria-labelledby="usage-totals-title">
+      <h2 id="usage-totals-title">Totals</h2>
+      <dl className="usage-totals-grid">
+        {metrics.map(([label, value]) => (
+          <div key={label} className="usage-metric">
+            <dt>{label}</dt>
+            <dd className={figure}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   );
 }
 

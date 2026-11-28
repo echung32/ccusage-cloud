@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { FilterBar } from "../FilterBar";
@@ -16,6 +16,20 @@ describe("FilterBar", () => {
     );
     await userEvent.selectOptions(screen.getByLabelText("Source"), "cursor");
     expect(onChange).toHaveBeenCalledWith({ device: "d1", source: "cursor" });
+  });
+  it("offers claude and codex, then other sources from the data and the filter", () => {
+    render(
+      <FilterBar
+        filters={{ source: "pi" }}
+        sources={["codex", "opencode"]}
+        devices={[]}
+        onChange={() => {}}
+      />,
+    );
+    const options = within(screen.getByLabelText("Source"))
+      .getAllByRole("option")
+      .map((option) => option.getAttribute("value"));
+    expect(options).toEqual(["", "claude", "codex", "opencode", "pi"]);
   });
   it("clears filters", async () => {
     const onChange = vi.fn();

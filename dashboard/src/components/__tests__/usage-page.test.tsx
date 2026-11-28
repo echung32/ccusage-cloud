@@ -351,6 +351,63 @@ describe("UsagePage", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("shows the Totals row with processed, cached, uncached, output and savings", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    const totals = await screen.findByRole("region", { name: "Totals" });
+    const pairs = within(totals)
+      .getAllByRole("term")
+      .map((term) => [term.textContent, term.nextElementSibling?.textContent]);
+    expect(pairs).toEqual([
+      ["Processed tokens", "9.76B"],
+      ["Cached input", "9.49B"],
+      ["Uncached input", "76.5M"],
+      ["Output", "42.1M"],
+      ["Cache savings", "$45,164.70"],
+    ]);
+  });
+
+  it("switches the share bars with the mode", async () => {
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    expect(await screen.findByRole("heading", { name: "Cost by type" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Cost by speed" })).toBeInTheDocument();
+    await userEvent.keyboard("t");
+    expect(screen.getByRole("heading", { name: "Tokens by type" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Cost by speed" })).not.toBeInTheDocument();
+  });
+
+  it("opens the Project tab from ?breakdown=project and keeps the tab in the URL", async () => {
+    window.history.replaceState(null, "", "/?breakdown=project");
+    vi.stubGlobal(
+      "fetch",
+      api(usage({ projects: [{ projectPath: "/work/app", sessions: 4, tokens: 2_000, costUsd: 150 }] })),
+    );
+    render(<UsagePage />);
+    const group = await screen.findByRole("group", { name: "Usage breakdown" });
+    expect(within(group).getByRole("button", { name: "Project" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("columnheader", { name: "Project" })).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "/work/app" })).toBeInTheDocument();
+    await userEvent.click(within(group).getByRole("button", { name: "Day" }));
+    expect(new URL(window.location.href).searchParams.get("breakdown")).toBe("day");
+    const days = screen.getByRole("region", { name: "Usage breakdown by day" });
+    expect(within(days).getByRole("columnheader", { name: "Day" })).toBeInTheDocument();
+    await userEvent.click(within(group).getByRole("button", { name: "Model" }));
+    expect(new URL(window.location.href).searchParams.has("breakdown")).toBe(false);
+  });
+
+  it("builds the Day table from the same periods as the chart", async () => {
+    window.history.replaceState(null, "", "/?breakdown=day&range=7d");
+    vi.stubGlobal("fetch", api());
+    render(<UsagePage />);
+    const table = await screen.findByRole("region", { name: "Usage breakdown by day" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    // Seven zero-filled local days, newest first.
+    expect(rows).toHaveLength(7);
+    expect(within(rows[0]!).getAllByRole("cell")[0]).toHaveTextContent("Nov 28");
+    expect(within(rows[6]!).getAllByRole("cell")[0]).toHaveTextContent("Nov 22");
+  });
+
   it("sends an unauthenticated viewer to the gateway", async () => {
     const loc = { href: "https://ccusage.ethanchung.dev/" };
     vi.stubGlobal("location", loc as unknown as Location);

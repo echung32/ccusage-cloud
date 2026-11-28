@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionsTable } from "../SessionsTable";
@@ -54,6 +54,107 @@ describe("SessionsTable", () => {
     // Tokens and cost come from the /api/sessions `tokens` and `costUsd` fields.
     expect(screen.getByText("100")).toBeInTheDocument();
     expect(screen.getByText("$0.50")).toBeInTheDocument();
+  });
+
+  it("tags legacy rows and names sources in the Sessions header", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify(
+              url.startsWith("/api/me")
+                ? { id: "u1", email: null, devices: [] }
+                : {
+                    sessions: [
+                      {
+                        source: "claude",
+                        sessionId: "new-1",
+                        deviceId: "d1",
+                        legacy: false,
+                        tokens: 9_760_000,
+                        costUsd: 1234.5,
+                        firstActivity: null,
+                        lastActivity: "2026-06-24T11:00:00Z",
+                        modelsUsed: [],
+                        projectPath: "/a",
+                      },
+                      {
+                        source: "claude-code",
+                        sessionId: "old-1",
+                        deviceId: "d1",
+                        legacy: true,
+                        tokens: 5,
+                        costUsd: 0,
+                        firstActivity: null,
+                        lastActivity: "2026-06-24T10:00:00Z",
+                        modelsUsed: [],
+                        projectPath: "/b",
+                      },
+                    ],
+                    nextCursor: null,
+                  },
+            ),
+            { status: 200 },
+          ),
+        ),
+      ),
+    );
+    render(<SessionsTable />);
+    expect(screen.getByRole("heading", { level: 1, name: "Sessions" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("old-1")).toBeInTheDocument());
+    const legacyRow = screen.getByText("old-1").closest("tr")!;
+    expect(within(legacyRow).getByText("legacy")).toHaveClass("tag");
+    const newRow = screen.getByText("new-1").closest("tr")!;
+    expect(within(newRow).queryByText("legacy")).not.toBeInTheDocument();
+    expect(within(newRow).getByText("Claude Code")).toBeInTheDocument();
+    expect(within(newRow).getByText("9.76M")).toBeInTheDocument();
+    expect(within(newRow).getByText("$1,234.50")).toBeInTheDocument();
+  });
+
+  it("offers claude, codex and the sources in the data as Source options", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify(
+              url.startsWith("/api/me")
+                ? { id: "u1", email: null, devices: [] }
+                : {
+                    sessions: [
+                      {
+                        source: "opencode",
+                        sessionId: "s1",
+                        deviceId: "d1",
+                        legacy: true,
+                        tokens: 1,
+                        costUsd: 0,
+                        firstActivity: null,
+                        lastActivity: null,
+                        modelsUsed: [],
+                        projectPath: "",
+                      },
+                    ],
+                    nextCursor: null,
+                  },
+            ),
+            { status: 200 },
+          ),
+        ),
+      ),
+    );
+    render(<SessionsTable />);
+    await waitFor(() => expect(screen.getByText("s1")).toBeInTheDocument());
+    const options = within(screen.getByLabelText("Source"))
+      .getAllByRole("option")
+      .map((option) => [option.getAttribute("value"), option.textContent]);
+    expect(options).toEqual([
+      ["", "All sources"],
+      ["claude", "Claude Code"],
+      ["codex", "Codex"],
+      ["opencode", "opencode"],
+    ]);
   });
 
   it("loads personal sessions on a legacy group URL", async () => {

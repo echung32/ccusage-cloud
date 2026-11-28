@@ -55,6 +55,8 @@ describe("SettingsDevices", () => {
     vi.stubGlobal("fetch", f);
     render(<SettingsDevices />);
     await waitFor(() => expect(screen.getByText("laptop")).toBeInTheDocument());
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText(/share my usage/i)).not.toBeInTheDocument();
     expect(screen.getByText(/usage is private/i)).toBeInTheDocument();
   });

@@ -200,13 +200,37 @@ main {
   outline: none;
 }
 
-/* Page structure. */
-.page-heading {
+/* Page structure: a header bar like Usage's, then the content. */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.page-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 20px;
+  gap: 12px;
+  min-height: 48px;
+  margin: -24px -24px 8px;
+  padding: 8px 16px 8px 24px;
+  border-bottom: 1px solid var(--border);
+}
+.page-header h1 {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: inherit;
+}
+.page-section {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+.page-more {
+  align-self: center;
+  margin-top: 16px;
 }
 .eyebrow {
   font-size: 11px;
@@ -218,7 +242,7 @@ main {
 }
 .page-description {
   color: var(--muted);
-  margin-top: 4px;
+  font-size: 13px;
 }
 .stack {
   display: flex;
@@ -228,12 +252,15 @@ main {
 .panel {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 16px;
   min-width: 0;
 }
 .panel-heading {
   margin-bottom: 12px;
+}
+.panel-heading h2 {
+  font-weight: 500;
 }
 .panel-heading p {
   font-size: 12px;
@@ -251,18 +278,19 @@ main {
 .filter-bar label {
   flex: 1;
   min-width: 120px;
-}
-.filter-panel {
-  padding: 12px 16px;
+  max-width: 220px;
 }
 .filter-bar label,
 label.field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   font-size: 12px;
-  font-weight: 500;
   color: var(--muted);
+}
+.filter-bar select,
+.filter-bar input {
+  color: var(--fg);
 }
 input,
 select {
@@ -325,11 +353,11 @@ table {
   font-size: 13px;
 }
 th {
-  padding: 8px 10px;
+  padding: 8px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 400;
   white-space: nowrap;
 }
 th button {
@@ -343,10 +371,21 @@ th button {
   color: inherit;
 }
 td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--border);
+  padding: 10px 8px;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 50%, transparent);
   max-width: 320px;
   overflow-wrap: anywhere;
+}
+th.col-num,
+td.col-num {
+  text-align: right;
+  white-space: nowrap;
+}
+th.col-num button {
+  margin-left: auto;
+}
+td.col-num {
+  color: var(--muted);
 }
 tbody tr:last-child td {
   border-bottom: 0;
@@ -370,11 +409,28 @@ tbody tr:hover {
 }
 .tag {
   display: inline-block;
-  padding: 1px 6px;
+  padding: 0 6px;
   border: 1px solid var(--border);
   border-radius: 4px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 18px;
+}
+.session-source,
+.session-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-source {
+  white-space: nowrap;
+}
+.session-id {
+  flex-wrap: wrap;
+}
+.session-time {
+  color: var(--muted);
+  white-space: nowrap;
 }
 .mono {
   font-family: var(--font-mono);
@@ -1000,6 +1056,210 @@ tbody tr:hover {
   border-top: 1px solid var(--border);
 }
 
+/* Totals, share bars and the breakdown. */
+.usage-totals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.usage-totals h2,
+.usage-breakdown h2 {
+  font-weight: 500;
+}
+.usage-totals-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+  margin: 0;
+  padding: 4px 0;
+}
+@media (min-width: 768px) {
+  .usage-totals-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+.usage-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.usage-metric dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+.usage-metric dd {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 500;
+}
+.usage-shares {
+  display: grid;
+  gap: 32px 48px;
+}
+@media (min-width: 1024px) {
+  .usage-shares {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.usage-share {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.usage-share-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.usage-share-aside {
+  font-size: 12px;
+  color: var(--muted);
+}
+.usage-share-value {
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.usage-share-bar {
+  display: flex;
+  height: 8px;
+  gap: 2px;
+}
+.usage-share-segment {
+  height: 100%;
+  min-width: 4px;
+  border-radius: 2px;
+}
+.usage-share-segment:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+.usage-share-segment:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+.usage-share-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+.usage-share-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.usage-share-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.usage-share-label,
+.usage-muted {
+  color: var(--muted);
+}
+
+.usage-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.usage-breakdown-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.usage-table {
+  font-size: 14px;
+}
+.usage-table th,
+.usage-table td {
+  max-width: none;
+  overflow-wrap: normal;
+}
+.usage-table td {
+  color: var(--muted);
+}
+.usage-table tr > :first-child {
+  padding-left: 8px;
+}
+.usage-table tr > :last-child {
+  padding-right: 8px;
+}
+.usage-table .usage-col-num {
+  padding-left: 24px;
+  text-align: right;
+  white-space: nowrap;
+}
+.usage-table .usage-col-strong {
+  color: var(--fg);
+}
+.usage-table .usage-col-rank {
+  width: 1%;
+  padding-right: 12px;
+  font-size: 12px;
+}
+.usage-table .usage-col-name {
+  width: 100%;
+  color: var(--fg);
+}
+.usage-table td.usage-col-name {
+  overflow-wrap: anywhere;
+}
+.usage-model-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* Keeps a row without a bar as tall as one with it. */
+.usage-model-name.is-barless {
+  padding: 4px 0;
+}
+.usage-model-bar {
+  max-width: 12rem;
+  height: 2px;
+  margin-top: 6px;
+}
+.usage-model-bar-fill {
+  height: 100%;
+  min-width: 0.5rem;
+  border-radius: 999px;
+}
+.usage-table-scroll {
+  overflow-x: auto;
+  outline: none;
+}
+.usage-table-scroll:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+.usage-day-table {
+  white-space: nowrap;
+}
+.usage-day-table .usage-col-period {
+  width: 40%;
+  color: var(--fg);
+}
+.usage-table-empty td {
+  padding: 24px 8px;
+  text-align: center;
+}
+.usage-show-more {
+  align-self: center;
+}
+@media (max-width: 639px) {
+  .usage-col-share {
+    display: none;
+  }
+}
+
 @media (max-width: 767px) {
   .usage-controls-wide {
     display: none;
@@ -1021,8 +1281,9 @@ tbody tr:hover {
   main {
     padding: 16px;
   }
-  .page-heading {
-    align-items: start;
+  .page-header {
+    margin: -16px -16px 8px;
+    padding: 8px 8px 8px 16px;
   }
   .settings-grid,
   .login-page {
