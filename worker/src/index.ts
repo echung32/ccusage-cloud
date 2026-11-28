@@ -97,32 +97,44 @@ app.post("/ingest/daily", deviceAuth, async (c) => {
 /**
  * Reads a request body as UTF-8 text, or returns null as soon as it passes `max` bytes. The
  * stream is then cancelled, so an oversized upload is never buffered whole.
+ *
+ * Each chunk is copied into one growable buffer as it arrives and then dropped, so the memory
+ * held depends only on the byte count, never on how many chunks the body came in. The buffer
+ * starts at `sizeHint` (the declared Content-Length) when that is within the cap, otherwise at
+ * 64 KiB, and doubles up to `max + 1` bytes.
  */
 async function readCapped(
   stream: ReadableStream<Uint8Array> | null,
   max: number,
+  sizeHint: number,
 ): Promise<string | null> {
   if (stream === null) return "";
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
+  const limit = max + 1;
+  const initial =
+    Number.isSafeInteger(sizeHint) && sizeHint > 0 && sizeHint <= max
+      ? sizeHint
+      : 64 * 1024;
+  let buffer = new Uint8Array(Math.min(initial, limit));
   let total = 0;
+  const reader = stream.getReader();
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    total += value.byteLength;
-    if (total > max) {
+    if (total + value.byteLength > max) {
       await reader.cancel();
       return null;
     }
-    chunks.push(value);
+    if (total + value.byteLength > buffer.length) {
+      let size = buffer.length;
+      while (size < total + value.byteLength) size = Math.min(size * 2, limit);
+      const grown = new Uint8Array(size);
+      grown.set(buffer.subarray(0, total));
+      buffer = grown;
+    }
+    buffer.set(value, total);
+    total += value.byteLength;
   }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder().decode(buffer.subarray(0, total));
 }
 
 // The CLI's own reader: per-file, rev-tagged hourly buckets (R31).
@@ -140,7 +152,11 @@ app.post("/ingest/usage", deviceAuth, async (c) => {
   if (declared > MAX_USAGE_BODY_BYTES) {
     return c.json({ error: "payload too large" }, 413);
   }
-  const text = await readCapped(c.req.raw.body, MAX_USAGE_BODY_BYTES);
+  const text = await readCapped(
+    c.req.raw.body,
+    MAX_USAGE_BODY_BYTES,
+    declared,
+  );
   if (text === null) return c.json({ error: "payload too large" }, 413);
   let body: unknown = null;
   try {

@@ -193,6 +193,28 @@ describe('POST /ingest/usage: auth & validation', () => {
     expect(await rowsOf(userId, deviceId, key)).toHaveLength(300);
   });
 
+  it('stores a body streamed as 50,000 one-byte chunks, multi-byte UTF-8 split across them (R35)', async () => {
+    const { token, userId, deviceId } = await seedDevice(env);
+    const key = fileKey();
+    const path = `/w/${'é'.repeat(100)}`;
+    const buckets = hours(1, 0, { projectPath: path });
+    const base = new TextEncoder().encode(JSON.stringify({ files: [entry({ fileKey: key, buckets })] })).length;
+    // Pad the session id (default 'S1', 2 bytes) so the body is exactly 50,000 bytes.
+    const sessionId = 's'.repeat(2 + 50_000 - base);
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ files: [entry({ fileKey: key, buckets: hours(1, 0, { projectPath: path, sessionId }) })] }),
+    );
+    expect(bytes.length).toBe(50_000);
+    const res = await streamed(token, bytes, 1).send();
+    expect(res.status).toBe(200);
+    const row = await env.DB.prepare(
+      'SELECT project_path AS p, session_id AS s FROM usage_hourly WHERE user_id=? AND device_id=? AND file_key=?',
+    )
+      .bind(userId, deviceId, key)
+      .first<{ p: string; s: string }>();
+    expect(row).toEqual({ p: path, s: sessionId });
+  });
+
   it('stores a valid body of 1.4 MB (R35)', async () => {
     const { token, userId, deviceId } = await seedDevice(env);
     const key = fileKey();
