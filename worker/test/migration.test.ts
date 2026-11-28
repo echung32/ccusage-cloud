@@ -67,3 +67,15 @@ describe('migration 0004', () => {
     );
   });
 });
+
+describe('migration 0005', () => {
+  it('creates legacy_superseded keyed by user, device, source and session', async () => {
+    const { results } = await env.DB.prepare('PRAGMA table_info(legacy_superseded)').all<{ name: string; pk: number }>();
+    expect(results.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name)).toEqual([
+      'user_id',
+      'device_id',
+      'source',
+      'session_id',
+    ]);
+  });
+});

@@ -1,13 +1,18 @@
 import type { SessionPayload, DailyPayload } from './schema';
 
+// A session the CLI's own reader has replaced (`legacy_superseded`, R45) is written superseded, so
+// a request that arrives after the new upload can't count it again; once superseded it stays so.
 const UPSERT = `
 INSERT INTO sessions (
   user_id, device_id, source, session_id,
   input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
   total_tokens, total_cost, credits, first_activity, last_activity,
-  models_used, model_breakdowns, project_path, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  models_used, model_breakdowns, project_path, updated_at, superseded_at
+) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+  (SELECT ?17 FROM legacy_superseded l
+   WHERE l.user_id = ?1 AND l.device_id = ?2 AND l.source = ?3 AND l.session_id = ?4))
 ON CONFLICT (user_id, device_id, source, session_id, project_path) DO UPDATE SET
+  superseded_at         = COALESCE(sessions.superseded_at, excluded.superseded_at),
   input_tokens          = excluded.input_tokens,
   output_tokens         = excluded.output_tokens,
   cache_creation_tokens = excluded.cache_creation_tokens,

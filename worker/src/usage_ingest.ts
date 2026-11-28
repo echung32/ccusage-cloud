@@ -107,10 +107,18 @@ const STATEMENTS = [
        FROM accepted a, json_each(a.buckets) b, json_each(b.value, '$.legacyIds') l
      )`,
 
-  // 7. The device was seen.
+  // 7. ...and recorded, so a legacy row written later (a delayed old client) is superseded as it
+  //    is written (R45): the order the two arrive in doesn't matter.
+  `${WITH_ACCEPTED}
+   INSERT INTO legacy_superseded (user_id, device_id, source, session_id)
+   SELECT DISTINCT ?1, ?2, a.source, l.value
+   FROM accepted a, json_each(a.buckets) b, json_each(b.value, '$.legacyIds') l WHERE true
+   ON CONFLICT DO NOTHING`,
+
+  // 8. The device was seen.
   `UPDATE devices SET last_seen_at = ?4 WHERE id = ?2`,
 
-  // 8. The per-entry answer, in request order. Last: the response is read from its result.
+  // 9. The per-entry answer, in request order. Last: the response is read from its result.
   `WITH ${ENTRIES}
    SELECT file_key AS fileKey, seg, ${MATCHES_STORED} AS accepted FROM entry ORDER BY idx`,
 ].map((sql) => ({ sql, params: Math.max(...[...sql.matchAll(/\?(\d)/g)].map((m) => Number(m[1]))) }));
