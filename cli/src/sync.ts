@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Config } from './config';
-import { hashUploaded, Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
+import { fileKeyOf, hashUploaded, Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
 import type { UsageBucket } from './usage/types';
 
@@ -54,8 +54,7 @@ function parseState(text: string): ServerFile[] {
       typeof f.hash === 'string' &&
       typeof f.complete === 'boolean' &&
       Number.isSafeInteger(f.rev) &&
-      (f.rev as number) >= 0 &&
-      (f.rev as number) < Number.MAX_SAFE_INTEGER,
+      (f.rev as number) >= 0,
   ) as ServerFile[];
 }
 
@@ -104,9 +103,12 @@ async function send(
   throw lastErr instanceof Error ? lastErr : new Error('request failed');
 }
 
+/** The server's cap on buckets per `POST /ingest/usage`. */
+export const MAX_REQUEST_BUCKETS = 500;
+
 function assertChunkSize(chunkSize: number): void {
-  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) {
-    throw new Error(`chunkSize must be a positive integer, got ${chunkSize}`);
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > MAX_REQUEST_BUCKETS) {
+    throw new Error(`chunkSize must be an integer from 1 to ${MAX_REQUEST_BUCKETS}, got ${chunkSize}`);
   }
 }
 
@@ -207,14 +209,17 @@ function scanOptions(cfg: Config, opts: Pick<SyncOpts, 'scan'>): ScanOptions {
  * Uploads every file the server doesn't hold complete under the hash of its current bucket set
  * (R31).
  * 1. `GET /ingest/state` gives the server's view, which replaces the ledger's acknowledgement
- *    cache. A stale save by an overlapping run therefore costs at most a re-upload.
- * 2. The scan reads new log lines. A deleted file is dropped from the ledger only once the server
- *    confirms it.
- * 3. The run's rev, now×1000 plus a random 0..999 and above both the ledger's last rev and every
- *    server rev, is saved before the first request.
- * 4. Each file goes up as segments `{ rev, hash, seg, segs }`. A rejected segment means a newer rev
- *    has the file: its remaining segments are skipped, which is not an error. A fully accepted file
- *    is marked clean in the cache, and the ledger is saved after each request.
+ *    cache before and after the scan. A stale save by an overlapping run therefore costs at most a
+ *    re-upload.
+ * 2. The run's rev: now×1000 plus a random 0..999, above both the ledger's last rev and every
+ *    server rev. Past Number.MAX_SAFE_INTEGER the sync fails before scanning or sending anything.
+ * 3. The scan reads new log lines. A deleted file is dropped from the ledger only once the server
+ *    confirms it, and a cold file is compacted only once this run's server state confirms it.
+ * 4. Each file goes up as segments `{ rev, hash, seg, segs }`, after the ledger (with the rev) is
+ *    saved. A rejected segment means the server has the file at a newer rev, or at this rev with
+ *    another set (R32): its remaining segments are skipped, which is not an error, and the file stays
+ *    dirty for the next sync. A fully accepted file is marked clean in the cache, and the ledger is
+ *    saved after each request.
  * - `rescan` re-reads every file whole and re-uploads all of them, empty files included.
  */
 export async function syncUsage(
@@ -232,16 +237,25 @@ export async function syncUsage(
   const ledger = Ledger.load(path);
   const server = parseState(await send(new URL('/ingest/state', cfg.serverUrl), undefined, cfg.token, fetchFn, retries));
   const serverFiles = new Map(server.map((f) => [f.fileKey, f]));
-  // Before the scan, so its drops, compactions and compacted re-reads follow the server...
+  const maxServerRev = server.reduce((max, f) => Math.max(max, f.rev), 0);
+  const candidate = Math.max(Math.trunc(now()) * 1000 + random(), maxServerRev + 1, ledger.lastRev() + 1);
+  if (!(candidate <= Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`the next rev (${candidate}) exceeds Number.MAX_SAFE_INTEGER; the server's revs are out of range`);
+  }
+  const rev = ledger.nextRev(candidate);
+
+  // Before the scan, so its drops and compacted re-reads follow the server...
   ledger.applyServerState(serverFiles);
   if (opts.rescan) ledger.markAllForRescan();
-  const { filesRead } = scanAll(ledger, scanOptions(cfg, opts));
-  // ...and after it, so files it saw first (a rebuilt ledger, a revived tombstone) do too.
-  if (!opts.rescan) ledger.applyServerState(serverFiles);
+  const scan = scanOptions(cfg, opts);
+  const { filesRead } = scanAll(ledger, { ...scan, compact: false });
+  // ...and after it, so files it saw first (a rebuilt ledger, a revived tombstone) do too (R32).
+  ledger.applyServerState(serverFiles);
+  if (opts.rescan) ledger.markPending(ledger.fileIds().map(fileKeyOf));
+  // Only now: a file is compacted only once this run's server state confirms it (R32).
+  ledger.compactCold(scan.now ?? Date.now());
   const dirty = ledger.dirtyFiles();
   ledger.markPending(dirty.map((f) => f.fileKey));
-  const maxServerRev = server.reduce((max, f) => Math.max(max, f.rev), 0);
-  const rev = ledger.nextRev(Math.max(Math.trunc(now()) * 1000 + random(), maxServerRev + 1));
   ledger.save(path);
 
   const hashes = new Map(dirty.map((f) => [f.fileKey, hashUploaded(f.buckets)]));
@@ -287,7 +301,7 @@ export function usageStatus(
 ): { files: number; buckets: number; dirtyFiles: number; lastSyncAt: number | null } {
   const path = opts.ledgerPath ?? defaultLedgerPath();
   const ledger = Ledger.load(path);
-  scanAll(ledger, { ...scanOptions(cfg, opts), offline: true });
+  scanAll(ledger, { ...scanOptions(cfg, opts), dropGone: false, compact: false });
   ledger.save(path);
   return { ...ledger.stats(), lastSyncAt: lastSyncAt(path) };
 }

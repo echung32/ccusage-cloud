@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -250,8 +250,8 @@ describe('syncUsage', () => {
     expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
   });
 
-  it('rejects a chunkSize that is not a positive integer', async () => {
-    for (const chunkSize of [0, -1, 1.5, Number.NaN]) {
+  it('rejects a chunkSize that is not an integer from 1 to 500', async () => {
+    for (const chunkSize of [0, -1, 1.5, Number.NaN, 501]) {
       await expect(syncUsage(cfg, opts(recordingFetch().fetchFn, { chunkSize }))).rejects.toThrow(/chunkSize/);
     }
   });
@@ -365,6 +365,98 @@ describe('syncUsage', () => {
       expect(next.bodies[0]!.files[0]!.rev).toBe(3_000_000);
       expect(canonical(server)).toEqual(canonical(await cleanServer()));
       expect(server.fileState(key)).toMatchObject({ rev: 3_000_000, complete: true });
+    });
+
+    it('an equal-rev collision with another hash is rejected, and the next sync converges (R32)', async () => {
+      const path = writeClaudeFile(home, 'f', { hours: 2 });
+      const server = new SimServer();
+      await syncUsage(cfg, opts(recordingFetch([], server).fetchFn, { now: () => 1_000, random: () => 0 }));
+      writeClaudeFile(home, 'f', { hours: 1 });
+      const snapshot = readFileSync(ledgerPath, 'utf8'); // the ledger both runs load
+
+      // X sends one row. Y read the same ledger and state, saw the file emptied, and drew the same
+      // random offset in the same ms: the same rev. Y's empty set reaches the server after X's row.
+      let yAtUpload!: () => void;
+      const yReady = new Promise<void>((r) => (yAtUpload = r));
+      let xLanded!: () => void;
+      const xApplied = new Promise<void>((r) => (xLanded = r));
+      const same = { now: () => 2_000, random: () => 5 };
+      const yFetch = recordingFetch([], server, {
+        before: async () => {
+          yAtUpload();
+          await xApplied;
+        },
+      });
+      let y: ReturnType<typeof syncUsage> | undefined;
+      const xFetch = recordingFetch([], server, {
+        before: async () => {
+          writeFileSync(ledgerPath, snapshot);
+          writeFileSync(path, '');
+          y = syncUsage(cfg, opts(yFetch.fetchFn, same));
+          await yReady;
+        },
+        after: () => xLanded(),
+      });
+      const x = await syncUsage(cfg, opts(xFetch.fetchFn, same));
+      const yRes = await y!;
+      const key = xFetch.bodies[0]!.files[0]!.fileKey;
+      expect(xFetch.bodies[0]!.files[0]!.rev).toBe(2_000_005);
+      expect(yFetch.bodies[0]!.files[0]).toMatchObject({ rev: 2_000_005, buckets: [] });
+      expect([x.rejected, yRes.rejected]).toEqual([0, 1]);
+      expect(server.rowsOf(key)).toHaveLength(1);
+
+      const next = recordingFetch([], server);
+      const after = await syncUsage(cfg, opts(next.fetchFn, { now: () => 3_000, random: () => 0 }));
+      expect(after).toMatchObject({ chunks: 1, rejected: 0 });
+      expect(server.rowsOf(key)).toEqual([]);
+      expect(canonical(server)).toEqual(canonical(await cleanServer()));
+    });
+
+    it('--rescan over a lost ledger empties a file the server still holds rows for (R32)', async () => {
+      const path = writeClaudeFile(home, 'f', { hours: 1 });
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      const key = rec.bodies[0]!.files[0]!.fileKey;
+      rmSync(ledgerPath);
+      writeFileSync(path, '');
+      const res = await syncUsage(cfg, opts(rec.fetchFn, { rescan: true }));
+      expect(res).toMatchObject({ chunks: 1, rejected: 0 });
+      expect(rec.bodies[1]!.files).toEqual([expect.objectContaining({ fileKey: key, buckets: [] })]);
+      expect(rec.server.rowsOf(key)).toEqual([]);
+    });
+
+    it('compacts only a file the server confirmed this run: a cold emptied file is sent first (R32)', async () => {
+      const path = writeClaudeFile(home, 'f', { hours: 1 });
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      const key = rec.bodies[0]!.files[0]!.fileKey;
+      // The ledger is lost and the file emptied ten days ago; the server still has its old row.
+      rmSync(ledgerPath);
+      writeFileSync(path, '');
+      const tenDaysAgo = new Date(Date.now() - 10 * 24 * 3_600_000);
+      utimesSync(path, tenDaysAgo, tenDaysAgo);
+      const res = await syncUsage(cfg, opts(rec.fetchFn));
+      expect(res).toMatchObject({ chunks: 1, rejected: 0 });
+      expect(rec.bodies[1]!.files).toEqual([expect.objectContaining({ fileKey: key, buckets: [] })]);
+      expect(rec.server.rowsOf(key)).toEqual([]);
+      expect(Ledger.load(ledgerPath).stats()).toMatchObject({ files: 1, buckets: 0 }); // not compacted yet: confirmed next run
+
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(rec.bodies).toHaveLength(2);
+      expect(Ledger.load(ledgerPath).file(path)?.buckets).toBeNull(); // confirmed, so compacted
+    });
+
+    it('refuses a rev above Number.MAX_SAFE_INTEGER before sending anything (R32)', async () => {
+      writeFiles(1, 1);
+      const rec = recordingFetch();
+      const top = Number.MAX_SAFE_INTEGER;
+      rec.server.apply({ files: [{ fileKey: 'f'.repeat(16), source: 'claude', rev: top - 1, hash: 'h', seg: 0, segs: 1, buckets: [] }] });
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(rec.bodies[0]!.files[0]!.rev).toBe(top); // MAX_SAFE_INTEGER itself is still a valid rev
+
+      writeFiles(1, 2);
+      await expect(syncUsage(cfg, opts(rec.fetchFn))).rejects.toThrow(/rev .*exceeds Number\.MAX_SAFE_INTEGER/);
+      expect(rec.bodies).toHaveLength(1);
     });
 
     it('a delayed duplicate of seg 0 arriving after seg 1 at the same rev keeps both segments', async () => {
@@ -575,7 +667,7 @@ describe('chunkFiles', () => {
   it('returns no chunks for no files', () => {
     expect(chunkFiles([], 500)).toEqual([]);
   });
-  it('throws on a chunk size that is not a positive integer', () => {
-    for (const n of [0, -2, 2.5, Number.NaN]) expect(() => chunkFiles([file(3)], n)).toThrow(/chunkSize/);
+  it('throws on a chunk size that is not an integer from 1 to 500', () => {
+    for (const n of [0, -2, 2.5, Number.NaN, 501]) expect(() => chunkFiles([file(3)], n)).toThrow(/chunkSize/);
   });
 });

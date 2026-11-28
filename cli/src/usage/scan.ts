@@ -26,10 +26,15 @@ export interface ScanOptions {
   /** Clock for tombstone expiry and compaction, in ms. Defaults to Date.now(). */
   now?: number;
   /**
-   * The acknowledgement cache hasn't been checked against the server (`status`), so gone files
-   * are kept and nothing is compacted: both wait for a sync to confirm them (R31).
+   * Drop gone, acknowledged files (default true). `status` passes false: its acknowledgement
+   * cache isn't checked against the server, so drops wait for a sync (R31).
    */
-  offline?: boolean;
+  dropGone?: boolean;
+  /**
+   * Compact cold, acknowledged files at the end (default true). Sync passes false and compacts
+   * after reconciling with the server, so only server-confirmed files are compacted (R32).
+   */
+  compact?: boolean;
 }
 
 export interface ScanResult {
@@ -251,7 +256,7 @@ function rederive(
  *   in one pass after the main pass; one that couldn't be read completely is re-derived next scan.
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
  * - Acknowledged files unchanged for 7 days are compacted.
- * - Neither happens `offline`.
+ * - `dropGone: false` and `compact: false` turn those two off.
  */
 export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   const result: ScanResult = { filesRead: 0, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 };
@@ -285,14 +290,14 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,
   // unless it is compacted: a pending compacted file (--rescan) has no buckets left to send.
-  if (!opts.offline) {
+  if (opts.dropGone !== false) {
     const present = new Set(targets.map((t) => t.fileId));
     for (const fileId of ledger.fileIds()) {
       if (present.has(fileId) || (ledger.isDirty(fileId) && ledger.file(fileId)!.buckets !== null)) continue;
       if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
     }
-    ledger.compactCold(now);
   }
+  if (opts.compact !== false) ledger.compactCold(now);
 
   if (result.zstdSkipped > 0) {
     opts.log?.(
