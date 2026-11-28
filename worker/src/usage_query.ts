@@ -10,8 +10,9 @@ import type { UsageFilter, UsageQuery, UsageResponse, UsageTotals } from './usag
  *   many of the table's tier thresholds the bucket's average prompt exceeds), so each bucket bills
  *   at its own tier and every breakdown sums to the same total.
  * - Legacy data is unsuperseded `sessions` rows, one row per object entry of `model_breakdowns`
- *   (or, with none, the session columns as model '(unknown)'). It keeps ccusage's stored cost,
- *   split by type in the proportions of the list price, all at standard speed.
+ *   (or, with none, the session columns as model '(unknown)'); session tokens a model-only
+ *   breakdown leaves out are kept too (R43, `legacyRows`). It keeps ccusage's stored cost, split
+ *   by type in the proportions of the list price, all at standard speed.
  * - The day series adds, per (device, source, UTC day), how far `usage_daily` exceeds the new
  *   data's whole-day total, separately for tokens and cost.
  *
@@ -82,25 +83,65 @@ const USABLE_ENTRY = `CASE WHEN je.type = 'object'
   THEN json_type(je.value, '$.modelName') = 'text' AND json_extract(je.value, '$.modelName') <> ''
   ELSE 0 END`;
 
+/** Whether a usable entry (alias `je`) records any token count, rather than only a model and cost. */
+const HAS_TOKENS = `(json_type(je.value, '$.inputTokens') IS NOT NULL OR json_type(je.value, '$.outputTokens') IS NOT NULL
+  OR json_type(je.value, '$.cacheCreationTokens') IS NOT NULL OR json_type(je.value, '$.cacheReadTokens') IS NOT NULL)`;
+
+/** Columns that match a legacy session row in two of the CTEs below. */
+const sameSession = (a: string, b: string) =>
+  ['device_id', 'source', 'session_id', 'project_path'].map((c) => `${a}.${c} = ${b}.${c}`).join(' AND ');
+
 /**
- * One row per usable breakdown entry of each legacy session (unusable ones are skipped), or one
- * '(unknown)' row from the session columns when it has no usable entry.
+ * The `legacy` CTE (plus helpers): one row per usable breakdown entry of each legacy session
+ * (unusable ones are skipped), or one '(unknown)' row from the session columns when it has no
+ * usable entry. Each row keeps its stored cost.
+ *
+ * ccusage's Claude breakdowns may carry only a model name and a cost, with the token counts on the
+ * session (R43). When some usable entry has no token counts, the session's tokens beyond what its
+ * entries record (per channel, never below zero) are added to its model if it has just one, else
+ * to an '(unknown)' row with no cost. A breakdown whose entries all record tokens is used as is.
  */
 export function legacyRows(where: string): string {
   const field = (name: string) => `COALESCE(json_extract(je.value, '$.${name}'), 0)`;
-  return `legacy AS (
-    SELECT s.device_id, s.source, s.session_id, s.project_path,
+  return `legacy_s AS (
+    SELECT s.device_id, s.source, s.session_id, s.project_path, s.input_tokens, s.cache_read_tokens,
+           s.cache_creation_tokens, s.output_tokens, s.total_cost, ${BREAKDOWNS} AS breakdowns
+    FROM sessions s WHERE ${where}
+  ),
+  legacy_e AS (
+    SELECT ls.device_id, ls.source, ls.session_id, ls.project_path, je.key AS idx,
            json_extract(je.value, '$.modelName') AS model,
            ${field('inputTokens')} AS input, ${field('cacheReadTokens')} AS cache_read,
            ${field('cacheCreationTokens')} AS cache_write, ${field('outputTokens')} AS output,
-           ${field('cost')} AS cost
-    FROM sessions s, json_each(${BREAKDOWNS}) je
-    WHERE ${where} AND ${USABLE_ENTRY}
+           ${field('cost')} AS cost, ${HAS_TOKENS} AS has_tokens
+    FROM legacy_s ls, json_each(ls.breakdowns) je
+    WHERE ${USABLE_ENTRY}
+  ),
+  legacy_r AS (
+    SELECT e.device_id, e.source, e.session_id, e.project_path,
+           COUNT(DISTINCT e.model) AS models, MIN(e.idx) AS first_idx,
+           MAX(0, ls.input_tokens - SUM(e.input)) AS input,
+           MAX(0, ls.cache_read_tokens - SUM(e.cache_read)) AS cache_read,
+           MAX(0, ls.cache_creation_tokens - SUM(e.cache_write)) AS cache_write,
+           MAX(0, ls.output_tokens - SUM(e.output)) AS output
+    FROM legacy_e e JOIN legacy_s ls ON ${sameSession('ls', 'e')}
+    GROUP BY e.device_id, e.source, e.session_id, e.project_path
+    HAVING MIN(e.has_tokens) = 0
+  ),
+  legacy AS (
+    SELECT e.device_id, e.source, e.session_id, e.project_path, e.model,
+           e.input + COALESCE(r.input, 0) AS input, e.cache_read + COALESCE(r.cache_read, 0) AS cache_read,
+           e.cache_write + COALESCE(r.cache_write, 0) AS cache_write, e.output + COALESCE(r.output, 0) AS output,
+           e.cost
+    FROM legacy_e e LEFT JOIN legacy_r r ON ${sameSession('r', 'e')} AND r.models = 1 AND r.first_idx = e.idx
     UNION ALL
-    SELECT s.device_id, s.source, s.session_id, s.project_path, '(unknown)',
-           s.input_tokens, s.cache_read_tokens, s.cache_creation_tokens, s.output_tokens, s.total_cost
-    FROM sessions s
-    WHERE ${where} AND NOT EXISTS (SELECT 1 FROM json_each(${BREAKDOWNS}) je WHERE ${USABLE_ENTRY})
+    SELECT device_id, source, session_id, project_path, '(unknown)', input, cache_read, cache_write, output, 0
+    FROM legacy_r WHERE models > 1 AND input + cache_read + cache_write + output > 0
+    UNION ALL
+    SELECT ls.device_id, ls.source, ls.session_id, ls.project_path, '(unknown)',
+           ls.input_tokens, ls.cache_read_tokens, ls.cache_creation_tokens, ls.output_tokens, ls.total_cost
+    FROM legacy_s ls
+    WHERE NOT EXISTS (SELECT 1 FROM legacy_e e WHERE ${sameSession('e', 'ls')})
   )`;
 }
 
