@@ -10,6 +10,7 @@ import {
   CHANNELS,
   emptyState,
   HASH_BYTES,
+  mergeRederiveGroup,
   parseBucketKey,
   readState,
   writeState,
@@ -201,18 +202,19 @@ export class Ledger {
     return [...out];
   }
 
-  /** Directories with a pending ownership re-derive (R23), persisted across scans. */
-  rederiveDirs(): string[] {
-    return [...this.state.rederive];
+  /** Groups of directories with a pending ownership re-derive (R23, R25), persisted across scans. */
+  rederiveGroups(): string[][] {
+    return this.state.rederive.map((g) => [...g]);
   }
 
-  markRederive(dir: string): void {
-    if (!this.state.rederive.includes(dir)) this.state.rederive.push(dir);
+  /** Marks directories linked by one claim (or a single directory) as one re-derive group. */
+  markRederive(dirs: string[]): void {
+    this.state.rederive = mergeRederiveGroup(this.state.rederive, dirs);
   }
 
-  /** Called only once every live file in `dir` was read in the same re-derive pass. */
-  clearRederive(dir: string): void {
-    this.state.rederive = this.state.rederive.filter((d) => d !== dir);
+  /** After a re-derive pass: clears every group none of whose directories is `incomplete`. */
+  settleRederive(incomplete: Set<string>): void {
+    this.state.rederive = this.state.rederive.filter((g) => g.some((d) => incomplete.has(d)));
   }
 
   /**
@@ -297,15 +299,15 @@ export class Ledger {
   }
 
   /**
-   * Drops tombstones older than TOMBSTONE_MS. One that owned keys releases them, so copies in its
-   * directory may now count: that directory is marked for a re-derive. Only Claude files own keys,
-   * and a Claude file id is its path.
+   * Drops tombstones older than TOMBSTONE_MS, releasing their keys. Each expired Claude tombstone
+   * marks its directory for a re-derive, owned keys or not (R25). A Claude file id is its path;
+   * a `codex:` id has no directory to re-derive.
    */
   expireTombstones(now: number): void {
     for (const [id, t] of Object.entries(this.state.tombstones)) {
       if (now - t.detectedAt < TOMBSTONE_MS) continue;
       this.release(id, t.ownedKeys);
-      if (t.ownedKeys) this.markRederive(dirname(id));
+      if (!id.startsWith('codex:')) this.markRederive([dirname(id)]);
       delete this.state.tombstones[id];
     }
   }

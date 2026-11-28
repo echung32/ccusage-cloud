@@ -413,6 +413,57 @@ describe('scanAll', () => {
     expect(scanAll(l, opts).filesRead).toBe(0); // the re-derive completed and was cleared
   });
 
+  it.skipIf(!canChmod)('R25 (review 5): a cross-directory claim retries both directories together', () => {
+    const projects = join(home, '.claude', 'projects');
+    const a = join(projects, '-Users-x-a', 'a.jsonl');
+    const b = join(projects, '-Users-x-b', 'b.jsonl');
+    mkdirSync(join(projects, '-Users-x-a'), { recursive: true });
+    mkdirSync(join(projects, '-Users-x-b'), { recursive: true });
+    writeFileSync(a, `${claudeLine('x', 1)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    appendFileSync(a, `${claudeLine('k', 99)}\n`);
+    chmodSync(b, 0o000);
+    try {
+      expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    } finally {
+      chmodSync(b, 0o644);
+    }
+    expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+    expect(server.get(fileKeyOf(b))).toEqual([]);
+    expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
+    expect(l.rederiveGroups()).toEqual([]);
+  });
+
+  it.skipIf(!canChmod)('R25 (review 5): a directory whose listing fails keeps its pending re-derive', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    writeFileSync(a, `${claudeLine('x', 1)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    sync(l);
+    appendFileSync(a, `${claudeLine('k', 99)}\n`);
+    chmodSync(b, 0o000);
+    try {
+      expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    } finally {
+      chmodSync(b, 0o644);
+    }
+    expect(l.rederiveGroups()).toEqual([[dir]]);
+    chmodSync(dir, 0o000);
+    try {
+      expect(scanAll(l, opts).filesRead).toBe(0); // nothing listed
+      expect(l.rederiveGroups()).toEqual([[dir]]);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
+    expect(l.rederiveGroups()).toEqual([]);
+  });
+
   it.each([
     ['seen after the owner', 'c.jsonl'],
     ['seen before the owner', 'a.jsonl'],

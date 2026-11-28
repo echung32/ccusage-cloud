@@ -61,10 +61,22 @@ export interface LedgerState {
   files: Record<string, FileEntry>;
   tombstones: Record<string, Tombstone>;
   /**
-   * Claude directories whose ownership must be re-derived (`needsRederive`). A directory leaves
-   * this list only once every live file in it was read in the same re-derive pass.
+   * Claude directories whose ownership must be re-derived (`needsRederive`), in disjoint groups:
+   * directories linked by one claim share a group. A group leaves this list only once every live
+   * file in every member directory was read in the same re-derive pass.
    */
-  rederive: string[];
+  rederive: string[][];
+}
+
+/** Adds `dirs` as one group, merged with every existing group it overlaps. */
+export function mergeRederiveGroup(groups: string[][], dirs: string[]): string[][] {
+  const merged = new Set(dirs);
+  const rest: string[][] = [];
+  for (const group of groups) {
+    if (group.some((d) => merged.has(d))) for (const d of group) merged.add(d);
+    else rest.push(group);
+  }
+  return [...rest, [...merged].sort()];
 }
 
 export function emptyState(): LedgerState {
@@ -109,7 +121,7 @@ function isOwnedKeys(value: unknown): value is string {
  * - A live entry is an object; a compacted one is the tuple
  *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead, preferPath|null].
  * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq].
- * - `rederive` (omitted when empty) lists directories with a pending ownership re-derive.
+ * - `rederive` (omitted when empty) lists the groups of directories with a pending ownership re-derive.
  * - Bucket counts are CHANNELS order, then requests.
  */
 type DiskPath = 0 | [number, string];
@@ -133,7 +145,7 @@ interface DiskLedger {
   dirs: string[];
   files: Record<string, DiskLive | DiskCompact>;
   tombstones: Record<string, [number, string, string, number]>;
-  rederive?: string[];
+  rederive?: string[][];
 }
 
 function toDisk(state: LedgerState): DiskLedger {
@@ -177,7 +189,7 @@ function toDisk(state: LedgerState): DiskLedger {
   const tombstones: Record<string, [number, string, string, number]> = {};
   for (const [id, t] of Object.entries(state.tombstones)) tombstones[id] = [t.detectedAt, t.ownedKeys, t.ackedHash, t.seq];
   const disk: DiskLedger = { version: LEDGER_VERSION, redact: state.redact, nextSeq: state.nextSeq, dirs, files, tombstones };
-  if (state.rederive.length > 0) disk.rederive = [...state.rederive];
+  if (state.rederive.length > 0) disk.rederive = state.rederive.map((g) => [...g]);
   return disk;
 }
 
@@ -267,10 +279,17 @@ function fromDisk(value: unknown): LedgerState {
   if (redact !== null && typeof redact !== 'boolean') invalid();
   if (!isCount(nextSeq) || !Array.isArray(dirs) || !dirs.every((d) => typeof d === 'string')) invalid();
   if (!isObject(files) || Array.isArray(files) || !isObject(tombstones) || Array.isArray(tombstones)) invalid();
-  if (!Array.isArray(rederive) || !rederive.every((d) => typeof d === 'string')) invalid();
+  if (!Array.isArray(rederive)) invalid();
+  for (const g of rederive) if (!Array.isArray(g) || g.length === 0 || !g.every((d) => typeof d === 'string')) invalid();
   // Entries and tombstones only ever exist after a scan has set the mode.
   if (redact === null && (Object.keys(files).length > 0 || Object.keys(tombstones).length > 0)) invalid();
-  const state: LedgerState = { redact, nextSeq, files: {}, tombstones: {}, rederive: [...new Set(rederive as string[])] };
+  const state: LedgerState = {
+    redact,
+    nextSeq,
+    files: {},
+    tombstones: {},
+    rederive: (rederive as string[][]).reduce(mergeRederiveGroup, []),
+  };
   for (const [id, f] of Object.entries(files)) {
     const entry = fileFromDisk(id, f, dirs as string[]);
     if (entry.seq >= nextSeq) invalid();

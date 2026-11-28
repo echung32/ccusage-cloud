@@ -193,6 +193,29 @@ describe('Ledger', () => {
     expect(sum(l)).toBe(10);
   });
 
+  it('R25: re-derive groups merge when a claim spans them', () => {
+    const l = new Ledger();
+    l.markRederive(['/a']);
+    l.markRederive(['/b', '/c']);
+    l.markRederive(['/d']);
+    l.markRederive(['/a', '/c']);
+    expect(l.rederiveGroups()).toEqual([['/d'], ['/a', '/b', '/c']]);
+    l.settleRederive(new Set(['/b']));
+    expect(l.rederiveGroups()).toEqual([['/a', '/b', '/c']]); // /d done; /b holds its group back
+    l.settleRederive(new Set());
+    expect(l.rederiveGroups()).toEqual([]);
+  });
+
+  it('R25: an ownerless Claude tombstone marks its directory when it expires', () => {
+    const l = new Ledger();
+    l.replaceFile('/p/a.jsonl', { source: 'claude', path: '/p/a.jsonl', records: [], cursor: CURSOR });
+    l.replaceFile('codex:u', { source: 'codex', path: '/c/r.jsonl', records: [], cursor: CURSOR });
+    l.dropFile('/p/a.jsonl', 0);
+    l.dropFile('codex:u', 0);
+    l.expireTombstones(TOMBSTONE_MS);
+    expect(l.rederiveGroups()).toEqual([['/p']]);
+  });
+
   it('redacts the encoded project path and keeps unknown projects empty', () => {
     const l = new Ledger();
     l.useRedactMode(true);
@@ -354,7 +377,7 @@ describe('Ledger', () => {
     l.markClean([fileKeyOf('C')]);
     l.compactCold(COLD_MS);
     l.markNeedsFullRead('C');
-    l.markRederive('/p');
+    l.markRederive(['/p', '/q']);
     expect(l.file('C')!.buckets).toBeNull();
     const path = join(dir, 'nested', 'ledger.json');
     l.save(path);
@@ -367,7 +390,7 @@ describe('Ledger', () => {
     expect(back.file('C')).toEqual(l.file('C'));
     expect(back.seqOf('C')).toBe(l.seqOf('C'));
     expect(back.ownsKey('C', 'kc')).toBe(true);
-    expect(back.rederiveDirs()).toEqual(['/p']);
+    expect(back.rederiveGroups()).toEqual([['/p', '/q']]);
     const again = join(dir, 'again.json');
     back.save(again);
     expect(readFileSync(again, 'utf8')).toBe(readFileSync(path, 'utf8'));
@@ -418,7 +441,9 @@ describe('Ledger', () => {
       ['R17: a base64 cursor head', ledger({ ...good, cursor: [10, 1, 10, 'eyJ0eXBlIjoiYXNzaXN0YW50In0='] })],
       ['a tombstone without its seq', JSON.stringify({ version: 1, redact: false, nextSeq: 1, dirs: [], files: {}, tombstones: { '/p/t.jsonl': [0, ''] } })],
       ['preferPath on a claude entry', ledger({ ...good, preferPath: 0 })],
-      ['R23: a re-derive directory that is not a string', ledger(good, { rederive: [1] })],
+      ['R23: a re-derive directory that is not a string', ledger(good, { rederive: [[1]] })],
+      ['R25: a re-derive group that is not a list', ledger(good, { rederive: ['/p'] })],
+      ['R25: an empty re-derive group', ledger(good, { rederive: [[]] })],
     ];
     it.each([
       ['a live claude entry', ledger(good)],

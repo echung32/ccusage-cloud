@@ -23,23 +23,26 @@ export function codexRoots(env: NodeJS.ProcessEnv = process.env, home = homedir(
   return [join(base, 'sessions'), join(base, 'archived_sessions')];
 }
 
-function walk(dir: string, exts: string[], out: string[]): void {
+function walk(dir: string, exts: string[], out: string[], failed: string[] | undefined): void {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return; // missing or unreadable
+  } catch (err) {
+    // A missing directory has nothing in it; any other error means its contents are unknown.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') failed?.push(dir);
+    return;
   }
   for (const entry of entries) {
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, exts, out);
+    if (entry.isDirectory()) walk(full, exts, out, failed);
     else if (entry.isFile() && exts.some((e) => entry.name.endsWith(e))) out.push(full);
   }
 }
 
-export function listLogFiles(roots: string[], exts: string[]): string[] {
+/** Lists matching files under `roots`. Directories that exist but can't be listed go to `failed`. */
+export function listLogFiles(roots: string[], exts: string[], failed?: string[]): string[] {
   const out: string[] = [];
-  for (const root of roots) walk(root, exts, out);
+  for (const root of roots) walk(root, exts, out, failed);
   return out.sort();
 }
 

@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
@@ -62,6 +62,23 @@ describe('listLogFiles', () => {
     const files = listLogFiles([dir, join(dir, 'missing')], ['.jsonl']);
     expect(files).toEqual([join(p, 's', 'subagents', 'y.jsonl'), join(p, 'x.jsonl')].sort());
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'R25: reports directories that exist but cannot be listed, not missing ones',
+    () => {
+      const locked = join(dir, 'locked');
+      mkdirSync(locked);
+      writeFileSync(join(locked, 'x.jsonl'), '');
+      const failed: string[] = [];
+      chmodSync(locked, 0o000);
+      try {
+        expect(listLogFiles([dir, join(dir, 'missing')], ['.jsonl'], failed)).toEqual([]);
+      } finally {
+        chmodSync(locked, 0o755);
+      }
+      expect(failed).toEqual([locked]);
+    },
+  );
 });
 
 describe('codexRolloutId', () => {

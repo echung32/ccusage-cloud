@@ -1,5 +1,5 @@
 import { statSync, type Stats } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, sep } from 'node:path';
 import { parseClaudeLine } from './claude.js';
 import { initialCodexState, isCodexState, parseCodexLine, type CodexState } from './codex.js';
 import {
@@ -169,35 +169,47 @@ function prepare(
   return { target, kind: read.kind, records, cursor, codexState, switching };
 }
 
-/** Applies a prepared read. Returns the Claude directories whose ownership must be re-derived. */
-function apply(ledger: Ledger, p: Prepared, result: ScanResult): string[] {
+/**
+ * Applies a prepared read. Returns the groups of Claude directories whose ownership must be
+ * re-derived; directories in one group retry together until all of them are read in one pass.
+ */
+function apply(ledger: Ledger, p: Prepared, result: ScanResult): string[][] {
   const { source, fileId, path } = p.target;
-  const dirs: string[] = [];
+  const groups: string[][] = [];
   if (source === 'claude') {
     // A file seen earlier than a key's current owner should own it: re-derive both directories.
     const later = ledger.laterOwners(fileId, p.records);
-    if (later.length > 0) dirs.push(dirname(path), ...later.map((id) => dirname(ledger.file(id)!.path)));
+    if (later.length > 0) groups.push([dirname(path), ...later.map((id) => dirname(ledger.file(id)!.path))]);
   }
   if (p.kind === 'append') {
     result.malformedRecords += ledger.appendFile(fileId, p).malformed;
-    return dirs;
+    return groups;
   }
   // Another copy of a rollout that bills less is an older prefix: keep what we have.
   const applied = ledger.replaceFile(fileId, { source, path, ...p }, p.switching);
   result.malformedRecords += applied.malformed;
-  if (applied.released && source === 'claude') dirs.push(dirname(path));
-  return dirs;
+  if (applied.released && source === 'claude') groups.push([dirname(path)]);
+  return groups;
 }
 
 /**
  * Re-derives ownership in the Claude directories marked `needsRederive` (a key was released or
  * claimed out of order, now or in an earlier scan): every live (listed) file there is read whole,
- * then the readable ones let go of their keys and are applied in seq order. A file that can't be
- * read keeps its flag, buckets and keys, and its directory stays marked, so the whole directory is
- * re-derived again on the next scan.
+ * then the readable ones let go of their keys and are applied in seq order.
+ * - A file that can't be read keeps its flag, buckets and keys.
+ * - A directory is incomplete if one of its files can't be read or its listing failed (it, or a
+ *   directory above it, couldn't be read). An incomplete directory keeps its whole group marked,
+ *   so every directory linked by the claim is re-derived again on the next scan.
  */
-function rederive(ledger: Ledger, targets: Target[], zstd: ZstdFn | null, opts: ScanOptions, result: ScanResult): void {
-  const dirs = new Set(ledger.rederiveDirs());
+function rederive(
+  ledger: Ledger,
+  targets: Target[],
+  listFailed: string[],
+  zstd: ZstdFn | null,
+  opts: ScanOptions,
+  result: ScanResult,
+): void {
+  const dirs = new Set(ledger.rederiveGroups().flat());
   if (dirs.size === 0) return;
   for (const id of ledger.fileIds()) {
     const entry = ledger.file(id)!;
@@ -205,7 +217,9 @@ function rederive(ledger: Ledger, targets: Target[], zstd: ZstdFn | null, opts: 
   }
   const inDirs = targets.filter((t) => t.source === 'claude' && dirs.has(dirname(t.path)));
   const prepared: Prepared[] = [];
-  const incomplete = new Set<string>();
+  const incomplete = new Set(
+    [...dirs].filter((dir) => listFailed.some((f) => dir === f || dir.startsWith(f.endsWith(sep) ? f : f + sep))),
+  );
   for (const target of bySeq(ledger, inDirs)) {
     let p: Prepared | undefined;
     try {
@@ -222,7 +236,7 @@ function rederive(ledger: Ledger, targets: Target[], zstd: ZstdFn | null, opts: 
     const { source, fileId, path } = p.target;
     result.malformedRecords += ledger.replaceFile(fileId, { source, path, ...p }).malformed;
   }
-  for (const dir of dirs) if (!incomplete.has(dir)) ledger.clearRederive(dir);
+  ledger.settleRederive(incomplete);
 }
 
 /**
@@ -240,8 +254,9 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-uploading usage.');
   // First, so a directory whose keys it releases is re-derived in this scan.
   ledger.expireTombstones(now);
+  const listFailed: string[] = [];
   const targets: Target[] = [
-    ...listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl']).map(
+    ...listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl'], listFailed).map(
       (path): Target => ({ source: 'claude', fileId: path, path }),
     ),
     ...codexTargets(ledger, listLogFiles(codexRoots(opts.env, opts.home), ['.jsonl', '.jsonl.zst']), zstd !== null),
@@ -253,13 +268,13 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   for (const target of bySeq(ledger, targets)) {
     try {
       const p = prepare(ledger, target, zstd, opts, result, false);
-      if (p) for (const dir of apply(ledger, p, result)) ledger.markRederive(dir);
+      if (p) for (const group of apply(ledger, p, result)) ledger.markRederive(group);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  rederive(ledger, targets, zstd, opts, result);
+  rederive(ledger, targets, listFailed, zstd, opts, result);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that.
