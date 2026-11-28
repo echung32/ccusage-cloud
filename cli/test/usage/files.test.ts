@@ -91,6 +91,15 @@ describe('listLogFiles', () => {
     expect(listLogFiles([dir], ['.jsonl'], [], ['subagent-artifacts'])).toEqual([join(dir, 's', 'keep.jsonl')]);
   });
 
+  it('lists nothing under a root that is itself inside a skipped directory', () => {
+    const root = join(dir, 'subagent-artifacts', 'agent', 'sessions');
+    mkdirSync(join(root, 'p'), { recursive: true });
+    writeFileSync(join(root, 'p', 'a.jsonl'), '');
+    writeFileSync(join(dir, 'keep.jsonl'), '');
+    expect(listLogFiles([root, dir], ['.jsonl'], [], ['subagent-artifacts'])).toEqual([join(dir, 'keep.jsonl')]);
+    expect(listLogFiles([root], ['.jsonl'])).toEqual([join(root, 'p', 'a.jsonl')]); // only when asked
+  });
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'an unreadable skipped directory is not reported as failed; an unreadable kept one still is',
     () => {

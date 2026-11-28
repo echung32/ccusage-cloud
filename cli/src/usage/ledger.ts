@@ -82,14 +82,20 @@ export function hashUploaded(buckets: UsageBucket[]): string {
   return hashBuckets(set);
 }
 
+/** Never produced by UTF-8 encoding, so no Claude key's bytes can begin with it. */
+const DOMAIN_MARK = Buffer.from([0xff]);
+
 /**
  * The ownership hash of a deduped source's key. Each source hashes in its own domain, so equal
- * strings from two sources never collide. Claude's input is the bare key, as in ledgers saved
- * before other sources were deduped; any other source's is prefixed with its name and a NUL.
+ * strings from two sources never collide. Claude's input is the bare UTF-8 key, as in ledgers
+ * saved before other sources were deduped. Any other source's is 0xff, its name, a NUL, then
+ * the key: no UTF-8 string, whatever it holds, encodes to bytes starting with 0xff.
  */
 function hashKey(source: Source, dedupeKey: string): string {
-  const input = source === 'claude' ? dedupeKey : `${source}\0${dedupeKey}`;
-  return createHash('sha256').update(input).digest().subarray(0, HASH_BYTES).toString('hex');
+  const hash = createHash('sha256');
+  if (source === 'claude') hash.update(dedupeKey);
+  else hash.update(Buffer.concat([DOMAIN_MARK, Buffer.from(`${source}\0${dedupeKey}`, 'utf8')]));
+  return hash.digest().subarray(0, HASH_BYTES).toString('hex');
 }
 
 function hashesOf(ownedKeys: string): string[] {

@@ -718,10 +718,16 @@ describe('syncUsage', () => {
       expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
     });
 
-    it.each(['claude', 'pi'] as const)(
-      'a Claude reply and a Pi reply with byte-identical keys both count (%s seen first)',
-      async (early) => {
-        // Claude's key is `${message.id}:${requestId}`, here exactly Pi's `pi:${responseId}:${ts}`.
+    // Claude's key is `${message.id}:${requestId}`. With id `pi:resp_1` it is exactly Pi's key
+    // `pi:${responseId}:${ts}`; with `pi\0pi:resp_1` it is a NUL-joined, source-tagged form of it.
+    it.each([
+      ['claude', 'pi:resp_1'],
+      ['pi', 'pi:resp_1'],
+      ['claude', 'pi\0pi:resp_1'],
+      ['pi', 'pi\0pi:resp_1'],
+    ] as const)(
+      'a Claude reply and a Pi reply with colliding key strings both count (%s seen first, Claude id %j)',
+      async (early, claudeId) => {
         const writeClaude = () => {
           const dir = join(home, '.claude', 'projects', '-Users-x-repo');
           mkdirSync(dir, { recursive: true });
@@ -731,7 +737,7 @@ describe('syncUsage', () => {
             sessionId: 'sess-1',
             cwd: '/Users/x/repo',
             requestId: String(T),
-            message: { id: 'pi:resp_1', model: 'claude-x', usage: { input_tokens: 1, output_tokens: 7 } },
+            message: { id: claudeId, model: 'claude-x', usage: { input_tokens: 1, output_tokens: 7 } },
           });
           writeFileSync(join(dir, 'a.jsonl'), `${line}\n`);
         };

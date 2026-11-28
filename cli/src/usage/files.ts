@@ -56,11 +56,15 @@ function walk(dir: string, w: Walk): void {
 
 /**
  * Lists matching files under `roots`. Directories that exist but can't be listed go to `failed`.
- * A directory named in `skipDirs` is never entered, so it can't fail either.
+ * A directory named in `skipDirs` is never entered, so it can't fail either; nor is a root with
+ * such a directory anywhere in its path.
  */
 export function listLogFiles(roots: string[], exts: string[], failed?: string[], skipDirs: readonly string[] = []): string[] {
   const w: Walk = { exts, out: [], failed, skipDirs };
-  for (const root of roots) walk(root, w);
+  for (const root of roots) {
+    if (root.split(/[\\/]/).some((segment) => skipDirs.includes(segment))) continue;
+    walk(root, w);
+  }
   return w.out.sort();
 }
 

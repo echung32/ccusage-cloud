@@ -87,6 +87,17 @@ describe('Ledger', () => {
     expect(l2.laterOwners('P', [rec({ source: 'pi', dedupeKey: key })])).toEqual([]);
   });
 
+  it('no Claude string, NUL included, hashes like a Pi key', () => {
+    const key = 'pi:resp_1:1';
+    for (const claudeKey of [`pi\0${key}`, `ÿpi\0${key}`, `\ud800pi\0${key}`]) {
+      const l = new Ledger();
+      put(l, 'C', [rec({ dedupeKey: claudeKey, tokens: { output: 7 } })]);
+      put(l, 'P', [rec({ source: 'pi', dedupeKey: key, tokens: { output: 10 } })], 'pi');
+      expect(sum(l)).toBe(17);
+      expect(l.ownsKey('P', key, 'pi')).toBe(true);
+    }
+  });
+
   it('hourOf, bucketKey and fileKeyOf', () => {
     expect(hourOf(Date.parse('2026-07-24T10:59:59.999Z'))).toBe('2026-07-24T10');
     const b = { source: 'claude', hour: 'h', sessionId: 's', model: 'm', speed: 'fast', projectPath: 'p' } as const;

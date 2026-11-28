@@ -1058,6 +1058,16 @@ describe('scanAll: Pi', () => {
     }
   });
 
+  it('reads nothing when PI_CODING_AGENT_DIR itself is inside a subagent-artifacts directory', () => {
+    const f = writePiFile(home, 's', { replies: [reply('resp_1', T, 10)] });
+    const agent = join(home, 'x', 'subagent-artifacts', 'agent');
+    mkdirSync(join(agent, 'sessions', 'p'), { recursive: true });
+    writeFileSync(join(agent, 'sessions', 'p', 's.jsonl'), readFileSync(f));
+    const l = new Ledger();
+    expect(scanAll(l, { ...opts, env: { PI_CODING_AGENT_DIR: agent } }).filesRead).toBe(0);
+    expect(l.fileIds()).toEqual([]);
+  });
+
   it('skips files under a subagent-artifacts directory', () => {
     const f = writePiFile(home, 's', { replies: [reply('resp_1', T, 10)] });
     const nested = join(piSessions(), 'x', 'subagent-artifacts');
