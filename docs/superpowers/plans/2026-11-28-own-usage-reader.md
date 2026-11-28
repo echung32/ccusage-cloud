@@ -343,6 +343,7 @@ export async function syncUsage(cfg: Config, opts?: SyncOpts): Promise<{ uploade
 >   2. `INSERT … SELECT … FROM json_each(?)`, over the flattened buckets
 >   3. the legacy supersede `UPDATE`
 > - A file posted with `buckets: []` deletes that file's rows.
+> - **Amendment R26.** Each file entry also carries `replace: boolean`. `true` means delete that file's rows first, then insert. `false` means upsert only, used for the continuation segments of a file larger than 500 buckets, which the CLI splits across requests in order. Statement 1 deletes only for entries with `replace: true`. Statement 2 must be an upsert (`ON CONFLICT … DO UPDATE`), so a retried continuation is idempotent. Add tests for: a 2-segment file → all rows present; a retry of segment 2 → no duplicates.
 > - The test "upserts with absolute values" becomes "replaces a file's rows": posting a file with buckets {h1, h2} and then with {h2} leaves only h2. Add a test that two different files with the same bucket key both count.
 
 
