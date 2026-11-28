@@ -31,8 +31,8 @@ describe('CLI sync end to end', () => {
 
     expect(await run(['sync'])).toBe(0);
 
-    expect(rec.urls).toEqual(['https://x.dev/ingest/usage']);
-    expect(rec.headers[0]!.authorization).toBe('Bearer cccloud_e2e');
+    expect(rec.urls).toEqual(['https://x.dev/ingest/state', 'https://x.dev/ingest/usage']);
+    for (const h of rec.headers) expect(h.authorization).toBe('Bearer cccloud_e2e');
     const files = rec.bodies[0]!.files;
     expect(files.map((f) => f.source).sort()).toEqual(['claude', 'codex']);
     const buckets = files.flatMap((f) => f.buckets);

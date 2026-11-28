@@ -25,6 +25,11 @@ export interface ScanOptions {
   log?: (msg: string) => void;
   /** Clock for tombstone expiry and compaction, in ms. Defaults to Date.now(). */
   now?: number;
+  /**
+   * The acknowledgement cache hasn't been checked against the server (`status`), so gone files
+   * are kept and nothing is compacted: both wait for a sync to confirm them (R31).
+   */
+  offline?: boolean;
 }
 
 export interface ScanResult {
@@ -246,6 +251,7 @@ function rederive(
  *   in one pass after the main pass; one that couldn't be read completely is re-derived next scan.
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
  * - Acknowledged files unchanged for 7 days are compacted.
+ * - Neither happens `offline`.
  */
 export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   const result: ScanResult = { filesRead: 0, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 };
@@ -279,12 +285,14 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that,
   // unless it is compacted: a pending compacted file (--rescan) has no buckets left to send.
-  const present = new Set(targets.map((t) => t.fileId));
-  for (const fileId of ledger.fileIds()) {
-    if (present.has(fileId) || (ledger.isDirty(fileId) && ledger.file(fileId)!.buckets !== null)) continue;
-    if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
+  if (!opts.offline) {
+    const present = new Set(targets.map((t) => t.fileId));
+    for (const fileId of ledger.fileIds()) {
+      if (present.has(fileId) || (ledger.isDirty(fileId) && ledger.file(fileId)!.buckets !== null)) continue;
+      if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
+    }
+    ledger.compactCold(now);
   }
-  ledger.compactCold(now);
 
   if (result.zstdSkipped > 0) {
     opts.log?.(

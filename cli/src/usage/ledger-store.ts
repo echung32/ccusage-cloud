@@ -71,7 +71,7 @@ export interface LedgerState {
    * file in every member directory was read in the same re-derive pass.
    */
   rederive: string[][];
-  /** The rev of the latest sync run (R30); every run's rev is greater. 0 before the first. */
+  /** The rev of the latest sync run; every later run's rev is greater. 0 before the first. */
   lastRev: number;
 }
 

@@ -146,6 +146,9 @@ export async function run(argv: string[]): Promise<number> {
     let s;
     try {
       s = usageStatus(cfg);
+    } catch (err) {
+      console.error(`Status failed: ${(err as Error).message}`);
+      return 1;
     } finally {
       release();
     }

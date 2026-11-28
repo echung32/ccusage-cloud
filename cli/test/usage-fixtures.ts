@@ -92,67 +92,115 @@ export interface WireFile {
   fileKey: string;
   source: string;
   rev: number;
-  replace: boolean;
+  hash: string;
+  seg: number;
+  segs: number;
   buckets: WireBucket[];
+}
+
+export interface StateFile {
+  fileKey: string;
+  rev: number;
+  hash: string;
+  complete: boolean;
 }
 
 const wireKey = (b: WireBucket) => [b.hour, b.sessionId, b.model, b.speed, b.projectPath].join('\t');
 
 /**
- * What the server holds (R8, R26, R30): each file's rows by bucket key, plus the rev that last
- * replaced them.
- * - `rev` < stored: rejected.
- * - `rev` == stored: applied (a retry or a continuation).
- * - `rev` > stored with `replace: true`: applied, and the stored rev updated.
- * - `rev` > stored with `replace: false`: rejected.
- * `replace: true` deletes the file's rows, then inserts; `replace: false` upserts.
+ * What the server holds under R31: per file, its rows tagged with the rev that wrote them, the
+ * latest rev with its hash and segment count, and the (rev, seg) segments received.
+ * - `rev` < stored: rejected, nothing touched.
+ * - Otherwise: rows and segments of an older rev are deleted, this segment's rows are upserted at
+ *   its rev, and the file's rev, hash and segs are set. A same-rev duplicate deletes nothing.
  */
-export class SimServer extends Map<string, Map<string, WireBucket>> {
-  revs = new Map<string, number>();
+export class SimServer {
+  private rows = new Map<string, Map<string, { rev: number; bucket: WireBucket }>>();
+  private files = new Map<string, { rev: number; hash: string; segs: number }>();
+  private segments = new Map<string, Array<{ rev: number; seg: number }>>();
 
-  apply(body: { files: WireFile[] }): { files: Array<{ fileKey: string; accepted: boolean }> } {
+  apply(body: { files: WireFile[] }): { files: Array<{ fileKey: string; seg: number; accepted: boolean }> } {
     return {
       files: body.files.map((f) => {
-        const stored = this.revs.get(f.fileKey) ?? Number.NEGATIVE_INFINITY;
-        const accepted = f.rev === stored || (f.rev > stored && f.replace);
-        if (accepted) {
-          this.revs.set(f.fileKey, f.rev);
-          const rows = f.replace ? new Map<string, WireBucket>() : (this.get(f.fileKey) ?? new Map<string, WireBucket>());
-          for (const b of f.buckets) rows.set(wireKey(b), b);
-          this.set(f.fileKey, rows);
-        }
-        return { fileKey: f.fileKey, accepted };
+        const stored = this.files.get(f.fileKey);
+        if (stored && f.rev < stored.rev) return { fileKey: f.fileKey, seg: f.seg, accepted: false };
+        const rows = this.rows.get(f.fileKey) ?? new Map<string, { rev: number; bucket: WireBucket }>();
+        for (const [k, r] of rows) if (r.rev < f.rev) rows.delete(k);
+        for (const b of f.buckets) rows.set(wireKey(b), { rev: f.rev, bucket: b });
+        this.rows.set(f.fileKey, rows);
+        const segs = (this.segments.get(f.fileKey) ?? []).filter((s) => s.rev >= f.rev);
+        if (!segs.some((s) => s.rev === f.rev && s.seg === f.seg)) segs.push({ rev: f.rev, seg: f.seg });
+        this.segments.set(f.fileKey, segs);
+        this.files.set(f.fileKey, { rev: f.rev, hash: f.hash, segs: f.segs });
+        return { fileKey: f.fileKey, seg: f.seg, accepted: true };
       }),
     };
+  }
+
+  /** `GET /ingest/state`: a file is complete once every segment of its current rev has arrived. */
+  state(): { files: StateFile[] } {
+    return {
+      files: [...this.files].map(([fileKey, f]) => ({
+        fileKey,
+        rev: f.rev,
+        hash: f.hash,
+        complete: (this.segments.get(fileKey) ?? []).filter((s) => s.rev === f.rev).length === f.segs,
+      })),
+    };
+  }
+
+  fileState(fileKey: string): StateFile | undefined {
+    return this.state().files.find((f) => f.fileKey === fileKey);
+  }
+
+  /** A file's rows, as read queries see them. */
+  rowsOf(fileKey: string): WireBucket[] {
+    return [...(this.rows.get(fileKey)?.values() ?? [])].map((r) => r.bucket);
+  }
+
+  fileKeys(): string[] {
+    return [...this.rows.keys()];
   }
 }
 
 export interface Recorded {
   fetchFn: typeof fetch;
   urls: string[];
+  /** Bodies of `POST /ingest/usage`, in order. */
   bodies: Array<{ files: WireFile[] }>;
   headers: Array<Record<string, string>>;
   server: SimServer;
 }
 
 /**
- * Per call, in order (then 200): a status that fails without applying, or `'lost'`, which
+ * Per upload, in order (then 200): a status that fails without applying, or `'lost'`, which
  * applies the request and then answers 503 (the response never arrived).
  */
 export type FakeStatus = number | 'lost';
 
 export interface FetchOpts {
-  /** Runs before the server sees each request, e.g. to interleave another sync. */
+  /** Runs before the server sees each upload, e.g. to interleave another sync. */
   before?: (body: { files: WireFile[] }, call: number) => void | Promise<void>;
+  /** Runs after the server applied an upload and before its response returns. */
+  after?: (body: { files: WireFile[] }, call: number) => void | Promise<void>;
+  /** Statuses for `GET /ingest/state`, per call (then 200). */
+  stateStatuses?: number[];
 }
 
 /** A fake fetch that records every call and answers like the server would. */
 export function recordingFetch(statuses: FakeStatus[] = [], server = new SimServer(), opts: FetchOpts = {}): Recorded {
   const rec: Omit<Recorded, 'fetchFn'> = { urls: [], bodies: [], headers: [], server };
   let call = 0;
+  let stateCall = 0;
   const fetchFn = (async (url: string | URL, init?: RequestInit) => {
     rec.urls.push(String(url));
     rec.headers.push({ ...(init?.headers as Record<string, string>) });
+    if (new URL(String(url)).pathname === '/ingest/state') {
+      if ((init?.method ?? 'GET') !== 'GET') return new Response('method not allowed', { status: 405 });
+      const status = opts.stateStatuses?.[stateCall++] ?? 200;
+      if (status !== 200) return new Response('error', { status });
+      return new Response(JSON.stringify(rec.server.state()), { status: 200 });
+    }
     const body = JSON.parse(String(init?.body)) as { files: WireFile[] };
     rec.bodies.push(body);
     const n = call++;
@@ -163,14 +211,17 @@ export function recordingFetch(statuses: FakeStatus[] = [], server = new SimServ
       return new Response('lost', { status: 503 });
     }
     if (status !== 200) return new Response('error', { status });
-    return new Response(JSON.stringify(rec.server.apply(body)), { status: 200 });
+    const res = rec.server.apply(body);
+    await opts.after?.(body, n);
+    return new Response(JSON.stringify(res), { status: 200 });
   }) as unknown as typeof fetch;
   return { ...rec, fetchFn };
 }
 
-/** A server map in a canonical order, for comparing two runs. */
+/** A server's rows in a canonical order, for comparing two runs. */
 export function canonical(server: SimServer): [string, string[]][] {
-  return [...server.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, rows]) => [k, [...rows.values()].map((b) => JSON.stringify(b)).sort()]);
+  return server
+    .fileKeys()
+    .sort()
+    .map((k) => [k, server.rowsOf(k).map((b) => JSON.stringify(b)).sort()]);
 }

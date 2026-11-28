@@ -3,8 +3,8 @@ import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, wri
 import { dirname, join } from 'node:path';
 
 /**
- * A best-effort lock so overlapping syncs usually don't duplicate work (R30). Correctness doesn't
- * depend on it: the server fences each file by the run's rev.
+ * A best-effort lock so overlapping syncs usually don't duplicate work. Correctness doesn't
+ * depend on it: each sync re-derives what to upload from the server's state (R31).
  */
 
 /** A lock older than this is from a process that died without removing it. */

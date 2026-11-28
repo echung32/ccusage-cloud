@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -59,5 +59,35 @@ describe('status command', () => {
     const out = output(log);
     expect(out).toContain('Pending:   0 file(s)');
     expect(out).not.toContain('Last sync: never');
+  });
+
+  it('keeps a deleted file until a sync confirms it with the server', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.stubGlobal('fetch', recordingFetch().fetchFn);
+    expect(await run(['sync'])).toBe(0);
+    unlinkSync(join(home, '.claude', 'projects', '-Users-x-repo', 's1.jsonl'));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await run(['status'])).toBe(0);
+    expect(output(log)).toContain('Files:     2');
+    expect(await run(['sync'])).toBe(0);
+    log.mockClear();
+    expect(await run(['status'])).toBe(0);
+    expect(output(log)).toContain('Files:     1');
+  });
+
+  it('prints "Status failed" and exits 1 when the ledger cannot be saved', async () => {
+    mkdirSync(join(cfgDir, `ledger.json.${process.pid}.tmp`)); // the temp file the save writes
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await run(['status'])).toBe(1);
+    expect(output(err)).toMatch(/^Status failed: /);
+    expect(existsSync(join(cfgDir, 'ledger.lock'))).toBe(false);
+  });
+
+  it('prints "Status failed" and exits 1 when the ledger cannot be read', async () => {
+    mkdirSync(join(cfgDir, 'ledger.json'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await run(['status'])).toBe(1);
+    expect(output(err)).toMatch(/^Status failed: /);
   });
 });

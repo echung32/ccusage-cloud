@@ -73,6 +73,16 @@ export function hashBuckets(buckets: Record<string, FileBucket>): string {
 
 const EMPTY_HASH = hashBuckets({});
 
+/**
+ * The hash of a bucket set as uploaded (a DirtyFile's, so with redaction applied); the server
+ * stores it, and it is what the ledger compares the server's state against (R31).
+ */
+export function hashUploaded(buckets: UsageBucket[]): string {
+  const set: Record<string, FileBucket> = {};
+  for (const b of buckets) addBucket(set, bucketKey(b), { tokens: b.tokens, requests: b.requests });
+  return hashBuckets(set);
+}
+
 function hashKey(dedupeKey: string): string {
   return createHash('sha256').update(dedupeKey).digest().subarray(0, HASH_BYTES).toString('hex');
 }
@@ -360,18 +370,44 @@ export class Ledger {
       }));
   }
 
-  /** The rev of the latest sync run; 0 before the first (R30). */
+  /** The rev of the latest sync run; 0 before the first. */
   lastRev(): number {
     return this.state.lastRev;
   }
 
   /**
-   * Starts a sync run (R30): its rev is `now`, or one past the last rev if the clock went back,
-   * so revs from one ledger only ever grow. The caller saves before sending anything.
+   * Starts a sync run: its rev is `candidate`, or one past the last rev if that is lower, so revs
+   * from one ledger only ever grow. The caller saves before sending anything.
    */
-  nextRev(now: number): number {
-    this.state.lastRev = Math.max(Math.trunc(now), this.state.lastRev + 1);
+  nextRev(candidate: number): number {
+    this.state.lastRev = Math.max(Math.trunc(candidate), this.state.lastRev + 1);
     return this.state.lastRev;
+  }
+
+  /**
+   * During a sync, before and after the scan (R31): the server's state replaces the
+   * acknowledgement cache, so whether a file is dirty is the server's call. A file is clean only if
+   * the server has it complete under the hash of its current bucket set.
+   * - A live entry takes the server's hash as acknowledged when complete, and is pending otherwise.
+   * - A compacted entry can't be hashed, so unless the server holds it complete under its
+   *   acknowledged hash it is re-read whole and pending.
+   * Files the server has that the ledger doesn't know are left alone. A hash that isn't one this
+   * CLI computes matches nothing.
+   */
+  applyServerState(server: ReadonlyMap<string, { hash: string; complete: boolean }>): void {
+    for (const [id, entry] of Object.entries(this.state.files)) {
+      const s = server.get(fileKeyOf(id));
+      const confirmed = s?.complete === true && /^[0-9a-f]{16}$/.test(s.hash) ? s.hash : null;
+      if (entry.buckets !== null && confirmed !== null) {
+        entry.ackedHash = confirmed;
+        delete entry.pending;
+      } else if (entry.buckets === null && confirmed === entry.ackedHash) {
+        delete entry.pending;
+      } else {
+        if (entry.buckets === null) entry.needsFullRead = true;
+        entry.pending = true;
+      }
+    }
   }
 
   /** Before an upload's first request: the files stay dirty until markClean, whatever they hash to (R27). */

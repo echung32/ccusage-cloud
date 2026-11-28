@@ -1,63 +1,96 @@
+import { randomInt } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Config } from './config';
-import { Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
+import { hashUploaded, Ledger, ledgerPath as defaultLedgerPath, type DirtyFile } from './usage/ledger';
 import { scanAll, type ScanOptions } from './usage/scan';
 import type { UsageBucket } from './usage/types';
 
 export interface SyncOpts {
   fetchFn?: typeof fetch;
   ledgerPath?: string;
-  /** Max buckets per request; a larger file is split into ordered segments (R26). */
+  /** Max buckets per segment and per request; a larger file is split into segments. */
   chunkSize?: number;
   retries?: number;
   /** Re-read every file whole and re-upload it as a complete set, empty files included (R27). */
   rescan?: boolean;
   scan?: Partial<ScanOptions>;
-  /** Clock for the run's rev (R30); defaults to Date.now. */
+  /** Clock for the run's rev, in ms; defaults to Date.now. */
   now?: () => number;
+  /** An integer in 0..999 for the run's rev; defaults to crypto.randomInt(1000). */
+  random?: () => number;
 }
 
-/** What the server says about each file entry of a request (R30). */
-interface IngestResponse {
-  files: Array<{ fileKey: string; accepted: boolean }>;
+/** What `GET /ingest/state` says about one of this device's files (R31). */
+interface ServerFile {
+  fileKey: string;
+  rev: number;
+  hash: string;
+  complete: boolean;
 }
 
-function parseIngestResponse(text: string): IngestResponse {
-  let body: unknown;
+function parseBody(text: string): unknown {
   try {
-    body = JSON.parse(text);
+    return JSON.parse(text);
   } catch {
-    body = null;
+    return null;
   }
-  const files = (body as { files?: unknown } | null)?.files;
-  if (
-    !Array.isArray(files) ||
-    !files.every((f) => typeof f?.fileKey === 'string' && typeof f?.accepted === 'boolean')
-  ) {
-    throw new Error(`unexpected response from /ingest/usage: ${text.slice(0, 200)}`);
+}
+
+function filesOf(text: string, endpoint: string, valid: (f: Record<string, unknown>) => boolean): unknown[] {
+  const files = (parseBody(text) as { files?: unknown } | null)?.files;
+  if (!Array.isArray(files) || !files.every((f) => typeof f === 'object' && f !== null && valid(f))) {
+    throw new Error(`unexpected response from ${endpoint}: ${text.slice(0, 200)}`);
   }
-  return { files };
+  return files;
+}
+
+function parseState(text: string): ServerFile[] {
+  return filesOf(
+    text,
+    '/ingest/state',
+    (f) =>
+      typeof f.fileKey === 'string' &&
+      typeof f.hash === 'string' &&
+      typeof f.complete === 'boolean' &&
+      Number.isSafeInteger(f.rev) &&
+      (f.rev as number) >= 0 &&
+      (f.rev as number) < Number.MAX_SAFE_INTEGER,
+  ) as ServerFile[];
+}
+
+/** Which segments of a request the server accepted (R31); a rejected one means a newer rev exists. */
+function parseIngestResponse(text: string): Array<{ fileKey: string; seg: number; accepted: boolean }> {
+  return filesOf(
+    text,
+    '/ingest/usage',
+    (f) => typeof f.fileKey === 'string' && Number.isSafeInteger(f.seg) && typeof f.accepted === 'boolean',
+  ) as Array<{ fileKey: string; seg: number; accepted: boolean }>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function postJson(
+/** A request with retries: 4xx fails at once, 5xx and network errors back off and retry. */
+async function send(
   url: URL,
   body: unknown,
   token: string,
   fetchFn: typeof fetch,
   retries: number,
 ): Promise<string> {
+  const init: RequestInit =
+    body === undefined
+      ? { method: 'GET', headers: { authorization: `Bearer ${token}` } }
+      : {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+          body: JSON.stringify(body),
+        };
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let status = 0;
     try {
-      const res = await fetchFn(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify(body),
-      });
+      const res = await fetchFn(url, init);
       if (res.ok) return await res.text();
       status = res.status;
       if (status < 500) throw new Error(`request failed: ${status} ${await res.text()}`);
@@ -77,33 +110,27 @@ function assertChunkSize(chunkSize: number): void {
   }
 }
 
-/** Part of a file's upload. A file within the limit is a single segment. */
+/** Segment `seg` of the `segs` a file's bucket set is split into; an empty file is one empty segment. */
 export interface Segment {
   file: DirtyFile;
+  seg: number;
+  segs: number;
   buckets: UsageBucket[];
-  /** The first segment replaces the file's rows on the server; later ones upsert into them. */
-  replace: boolean;
-  /** The file is clean once its last segment is acknowledged. */
-  last: boolean;
 }
 
 function segmentsOf(file: DirtyFile, chunkSize: number): Segment[] {
-  if (file.buckets.length <= chunkSize) return [{ file, buckets: file.buckets, replace: true, last: true }];
-  const out: Segment[] = [];
-  for (let i = 0; i < file.buckets.length; i += chunkSize) {
-    out.push({
-      file,
-      buckets: file.buckets.slice(i, i + chunkSize),
-      replace: i === 0,
-      last: i + chunkSize >= file.buckets.length,
-    });
-  }
-  return out;
+  const segs = Math.max(1, Math.ceil(file.buckets.length / chunkSize));
+  return Array.from({ length: segs }, (_, seg) => ({
+    file,
+    seg,
+    segs,
+    buckets: file.buckets.slice(seg * chunkSize, (seg + 1) * chunkSize),
+  }));
 }
 
 /**
- * Packs files into requests of at most `chunkSize` buckets (R26). A larger file is split into
- * ordered segments sent in consecutive requests; an empty file (a deletion of its rows) counts as one.
+ * Splits files into segments of at most `chunkSize` buckets and packs them, in order, into
+ * requests of at most `chunkSize` buckets; an empty segment counts as one.
  */
 export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
   assertChunkSize(chunkSize);
@@ -125,12 +152,14 @@ export function chunkFiles(files: DirtyFile[], chunkSize: number): Segment[][] {
 }
 
 /** The `POST /ingest/usage` form of a segment: token channels flattened onto each bucket. */
-function toWire(segment: Segment, rev: number) {
+function toWire(segment: Segment, rev: number, hash: string) {
   return {
     fileKey: segment.file.fileKey,
     source: segment.file.source,
     rev,
-    replace: segment.replace,
+    hash,
+    seg: segment.seg,
+    segs: segment.segs,
     buckets: segment.buckets.map((b) => ({
       hour: b.hour,
       sessionId: b.sessionId,
@@ -170,21 +199,23 @@ function saveLastSyncAt(ledgerFile: string, at: number): void {
   chmodSync(path, 0o600);
 }
 
-function scanOptions(cfg: Config, opts: SyncOpts): ScanOptions {
+function scanOptions(cfg: Config, opts: Pick<SyncOpts, 'scan'>): ScanOptions {
   return { redact: cfg.redactProjects ?? false, log: (m) => console.warn(m), ...opts.scan };
 }
 
 /**
- * Reads new log lines into the ledger, then uploads every dirty file's complete bucket set.
- * - Every dirty file is marked pending before the first request and stays dirty until its last
- *   segment is accepted (R27).
- * - The run's rev, saved with the ledger before the first request, goes on every file entry. The
- *   server rejects a file entry fenced off by a newer run (R30); that file's remaining segments
- *   are not sent and it stays dirty, for the next sync to re-upload.
- * - The ledger is saved after the scan and after each request, so a failed sync resumes where it
- *   stopped. Overlapping runs are safe: a stale save only causes re-uploads.
- * - `rescan` keeps the ledger's acknowledgements, seqs and tombstones but re-reads every file
- *   whole and re-uploads it, empty files included.
+ * Uploads every file the server doesn't hold complete under the hash of its current bucket set
+ * (R31).
+ * 1. `GET /ingest/state` gives the server's view, which replaces the ledger's acknowledgement
+ *    cache. A stale save by an overlapping run therefore costs at most a re-upload.
+ * 2. The scan reads new log lines. A deleted file is dropped from the ledger only once the server
+ *    confirms it.
+ * 3. The run's rev, now×1000 plus a random 0..999 and above both the ledger's last rev and every
+ *    server rev, is saved before the first request.
+ * 4. Each file goes up as segments `{ rev, hash, seg, segs }`. A rejected segment means a newer rev
+ *    has the file: its remaining segments are skipped, which is not an error. A fully accepted file
+ *    is marked clean in the cache, and the ledger is saved after each request.
+ * - `rescan` re-reads every file whole and re-uploads all of them, empty files included.
  */
 export async function syncUsage(
   cfg: Config,
@@ -194,35 +225,49 @@ export async function syncUsage(
   const chunkSize = opts.chunkSize ?? 500;
   const retries = opts.retries ?? 3;
   const path = opts.ledgerPath ?? defaultLedgerPath();
+  const now = opts.now ?? Date.now;
+  const random = opts.random ?? (() => randomInt(1000));
   assertChunkSize(chunkSize);
 
   const ledger = Ledger.load(path);
+  const server = parseState(await send(new URL('/ingest/state', cfg.serverUrl), undefined, cfg.token, fetchFn, retries));
+  const serverFiles = new Map(server.map((f) => [f.fileKey, f]));
+  // Before the scan, so its drops, compactions and compacted re-reads follow the server...
+  ledger.applyServerState(serverFiles);
   if (opts.rescan) ledger.markAllForRescan();
   const { filesRead } = scanAll(ledger, scanOptions(cfg, opts));
+  // ...and after it, so files it saw first (a rebuilt ledger, a revived tombstone) do too.
+  if (!opts.rescan) ledger.applyServerState(serverFiles);
   const dirty = ledger.dirtyFiles();
   ledger.markPending(dirty.map((f) => f.fileKey));
-  const rev = ledger.nextRev((opts.now ?? Date.now)());
+  const maxServerRev = server.reduce((max, f) => Math.max(max, f.rev), 0);
+  const rev = ledger.nextRev(Math.max(Math.trunc(now()) * 1000 + random(), maxServerRev + 1));
   ledger.save(path);
 
+  const hashes = new Map(dirty.map((f) => [f.fileKey, hashUploaded(f.buckets)]));
   const rejected = new Set<string>();
   let uploaded = 0;
   let chunks = 0;
   for (const chunk of chunkFiles(dirty, chunkSize)) {
-    // A file rejected earlier in this run sends none of its remaining segments.
     const segments = chunk.filter((s) => !rejected.has(s.file.fileKey));
     if (segments.length === 0) continue;
-    const body = { files: segments.map((s) => toWire(s, rev)) };
-    const text = await postJson(new URL('/ingest/usage', cfg.serverUrl), body, cfg.token, fetchFn, retries);
-    const accepted = new Set(parseIngestResponse(text).files.filter((f) => f.accepted).map((f) => f.fileKey));
+    const body = { files: segments.map((s) => toWire(s, rev, hashes.get(s.file.fileKey)!)) };
+    const text = await send(new URL('/ingest/usage', cfg.serverUrl), body, cfg.token, fetchFn, retries);
+    const accepted = new Set(
+      parseIngestResponse(text)
+        .filter((f) => f.accepted)
+        .map((f) => `${f.fileKey}:${f.seg}`),
+    );
     const clean: string[] = [];
     for (const s of segments) {
-      if (!accepted.has(s.file.fileKey)) {
-        rejected.add(s.file.fileKey);
+      const key = s.file.fileKey;
+      if (rejected.has(key)) continue;
+      if (!accepted.has(`${key}:${s.seg}`)) {
+        rejected.add(key);
         continue;
       }
       uploaded += s.buckets.length;
-      // A file cut short mid-way stays dirty, so the next sync resends it whole, starting with replace.
-      if (s.last) clean.push(s.file.fileKey);
+      if (s.seg === s.segs - 1) clean.push(key);
     }
     ledger.markClean(clean);
     ledger.save(path);
@@ -232,14 +277,17 @@ export async function syncUsage(
   return { uploaded, chunks, filesRead, rejected: rejected.size };
 }
 
-/** Scans without uploading and saves the ledger, so it works offline. */
+/**
+ * Scans without uploading and saves the ledger, so it works offline. Pending comes from the local
+ * acknowledgement cache, and gone files are kept until a sync confirms them with the server.
+ */
 export function usageStatus(
   cfg: Config,
   opts: Pick<SyncOpts, 'ledgerPath' | 'scan'> = {},
 ): { files: number; buckets: number; dirtyFiles: number; lastSyncAt: number | null } {
   const path = opts.ledgerPath ?? defaultLedgerPath();
   const ledger = Ledger.load(path);
-  scanAll(ledger, scanOptions(cfg, opts));
+  scanAll(ledger, { ...scanOptions(cfg, opts), offline: true });
   ledger.save(path);
   return { ...ledger.stats(), lastSyncAt: lastSyncAt(path) };
 }
