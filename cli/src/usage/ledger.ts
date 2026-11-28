@@ -253,6 +253,7 @@ export class Ledger {
     };
     if (read.codexState) next.codexState = read.codexState;
     if (entry?.preferPath === read.path) next.preferPath = read.path;
+    if (entry?.pending) next.pending = true;
     if (!entry) this.byFileKey.set(fileKeyOf(fileId), fileId);
     this.state.files[fileId] = next;
     this.claim(fileId, owned);
@@ -312,10 +313,11 @@ export class Ledger {
     }
   }
 
-  /** Whether the uploaded form of the file's buckets differs from the acknowledged one. */
+  /** Whether the file must be uploaded: pending, or its uploaded form differs from the acknowledged one. */
   isDirty(fileId: string): boolean {
     const entry = this.state.files[fileId];
-    return entry?.buckets != null && hashBuckets(this.view(entry.buckets)) !== entry.ackedHash;
+    if (entry?.buckets == null) return false;
+    return entry.pending === true || hashBuckets(this.view(entry.buckets)) !== entry.ackedHash;
   }
 
   /** Compacts acknowledged files whose contents haven't changed for COLD_MS. Returns how many. */
@@ -349,11 +351,30 @@ export class Ledger {
       }));
   }
 
+  /** Before an upload's first request: the files stay dirty until markClean, whatever they hash to (R27). */
+  markPending(fileKeys: string[]): void {
+    for (const fileKey of fileKeys) {
+      const id = this.byFileKey.get(fileKey);
+      const entry = id === undefined ? undefined : this.state.files[id];
+      if (entry) entry.pending = true;
+    }
+  }
+
+  /** `--rescan` (R27): every entry is re-read whole and re-uploaded as a complete set, empty or not. */
+  markAllForRescan(): void {
+    for (const entry of Object.values(this.state.files)) {
+      entry.needsFullRead = true;
+      entry.pending = true;
+    }
+  }
+
   markClean(fileKeys: string[]): void {
     for (const fileKey of fileKeys) {
       const id = this.byFileKey.get(fileKey);
       const entry = id === undefined ? undefined : this.state.files[id];
-      if (entry?.buckets) entry.ackedHash = hashBuckets(this.view(entry.buckets));
+      if (!entry?.buckets) continue;
+      entry.ackedHash = hashBuckets(this.view(entry.buckets));
+      delete entry.pending;
     }
   }
 

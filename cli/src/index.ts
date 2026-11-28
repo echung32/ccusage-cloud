@@ -26,6 +26,8 @@ Examples:
   ccusage-cloud sync
   ccusage-cloud status`;
 
+const BUSY = 'Skipped: another sync is running.';
+
 function loggedIn(redactFlag: boolean | undefined): Config | null {
   const cfg = loadConfig();
   if (!cfg) return null;
@@ -108,11 +110,15 @@ export async function run(argv: string[]): Promise<number> {
       console.error('Not logged in. Run `ccusage-cloud login --server <url> --token <token>`.');
       return 1;
     }
-    const { syncUsage } = await import('./sync');
+    const { syncUsage, LedgerBusyError } = await import('./sync');
     try {
       const { uploaded, chunks, filesRead } = await syncUsage(cfg, { rescan: values.rescan ?? false });
       console.log(`Read ${filesRead} log file(s); uploaded ${uploaded} bucket(s) in ${chunks} request(s).`);
     } catch (err) {
+      if (err instanceof LedgerBusyError) {
+        console.log(BUSY);
+        return 0;
+      }
       console.error(`Sync failed: ${(err as Error).message}`);
       return 1;
     }
@@ -125,8 +131,15 @@ export async function run(argv: string[]): Promise<number> {
       console.error('Not logged in.');
       return 1;
     }
-    const { usageStatus } = await import('./sync');
-    const s = usageStatus(cfg);
+    const { usageStatus, LedgerBusyError } = await import('./sync');
+    let s;
+    try {
+      s = usageStatus(cfg);
+    } catch (err) {
+      if (!(err instanceof LedgerBusyError)) throw err;
+      console.log(BUSY);
+      return 0;
+    }
     console.log(`Server:    ${cfg.serverUrl}`);
     console.log(`Last sync: ${s.lastSyncAt === null ? 'never' : new Date(s.lastSyncAt).toISOString()}`);
     console.log(`Files:     ${s.files}`);

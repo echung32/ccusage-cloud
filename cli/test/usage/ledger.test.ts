@@ -400,6 +400,43 @@ describe('Ledger', () => {
     expect(back.useRedactMode(true)).toBe(true); // the mode was persisted
   });
 
+  it('pending keeps a file dirty until markClean, across reads and save/load (R27)', () => {
+    const l = new Ledger();
+    l.useRedactMode(false);
+    put(l, 'A', [rec({ tokens: { output: 1 } })]);
+    put(l, 'E', []);
+    l.replaceFile('C', { source: 'claude', path: '/p/C.jsonl', records: [rec({ tokens: { output: 3 } })], cursor: { ...CURSOR, mtimeMs: 0 } });
+    l.markClean([fileKeyOf('A'), fileKeyOf('E'), fileKeyOf('C')]);
+    expect(l.compactCold(COLD_MS + 1)).toBe(3);
+    put(l, 'A', [rec({ tokens: { output: 1 } })]);
+    l.markClean([fileKeyOf('A')]);
+    expect(l.stats().dirtyFiles).toBe(0);
+
+    // Marked before its first segment is sent; a whole-file read that empties it keeps it pending.
+    l.markPending([fileKeyOf('A')]);
+    expect(l.dirtyFiles().map((f) => f.fileKey)).toEqual([fileKeyOf('A')]);
+    put(l, 'A', []);
+    expect(l.dirtyFiles()).toEqual([{ fileKey: fileKeyOf('A'), source: 'claude', buckets: [] }]);
+    expect(l.compactCold(Number.MAX_SAFE_INTEGER)).toBe(0); // a pending file is never compacted
+    const path = join(dir, 'pending.json');
+    l.save(path);
+    const back = Ledger.load(path);
+    expect(back.dirtyFiles()).toEqual(l.dirtyFiles());
+    back.markClean([fileKeyOf('A')]);
+    expect(back.stats().dirtyFiles).toBe(0);
+
+    // --rescan: every entry, compacted or empty, is re-read whole and re-uploaded.
+    back.markAllForRescan();
+    for (const id of ['A', 'E', 'C']) expect(back.file(id)!.needsFullRead).toBe(true);
+    expect(back.dirtyFiles().map((f) => f.fileKey)).toEqual([fileKeyOf('A')]); // compacted ones once re-read
+    back.save(path);
+    const again = Ledger.load(path);
+    expect(again.file('C')).toEqual(back.file('C'));
+    put(again, 'C', [rec({ tokens: { output: 3 } })]);
+    put(again, 'E', []);
+    expect(again.dirtyFiles().map((f) => f.fileKey).sort()).toEqual([fileKeyOf('A'), fileKeyOf('C'), fileKeyOf('E')].sort());
+  });
+
   it('missing ledger loads empty', () => {
     expect(Ledger.load(join(dir, 'none.json')).stats()).toEqual({ files: 0, buckets: 0, dirtyFiles: 0 });
   });

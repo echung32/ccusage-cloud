@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,6 +48,51 @@ describe('CLI sync end to end', () => {
     vi.stubGlobal('fetch', rec.fetchFn);
     vi.spyOn(console, 'log').mockImplementation(() => {});
     expect(await run(['sync', '--ccusage-bin', '/opt/ccusage'])).toBe(0);
+  });
+
+  describe('ledger lock (R28)', () => {
+    const cfgDir = () => join(home, 'xdg', 'ccusage-cloud');
+    const lock = () => join(cfgDir(), 'ledger.lock');
+    const hold = (at: number) => writeFileSync(lock(), JSON.stringify({ pid: 999_999, at }));
+
+    it('skips sync and status while another sync holds the lock', async () => {
+      writeClaudeFile(home, 's', { hours: 1 });
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.stubGlobal('fetch', recordingFetch().fetchFn);
+      expect(await run(['sync'])).toBe(0);
+      const before = readFileSync(join(cfgDir(), 'ledger.json'), 'utf8');
+
+      writeClaudeFile(home, 't', { hours: 2 });
+      hold(Date.now() - 60_000);
+      const fetchFn = vi.fn();
+      vi.stubGlobal('fetch', fetchFn);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      expect(await run(['sync'])).toBe(0);
+      expect(await run(['status'])).toBe(0);
+      expect(log.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/another sync is running/);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(readFileSync(join(cfgDir(), 'ledger.json'), 'utf8')).toBe(before);
+      expect(existsSync(lock())).toBe(true); // someone else's lock is left alone
+    });
+
+    it('takes over a stale lock and removes it when done', async () => {
+      writeClaudeFile(home, 's', { hours: 1 });
+      hold(Date.now() - 31 * 60_000);
+      const rec = recordingFetch();
+      vi.stubGlobal('fetch', rec.fetchFn);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      expect(await run(['sync'])).toBe(0);
+      expect(rec.bodies).toHaveLength(1);
+      expect(existsSync(lock())).toBe(false);
+    });
+
+    it('removes the lock after a failed sync', async () => {
+      writeClaudeFile(home, 's', { hours: 1 });
+      vi.stubGlobal('fetch', recordingFetch([401]).fetchFn);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(await run(['sync'])).toBe(1);
+      expect(existsSync(lock())).toBe(false);
+    });
   });
 
   it('reports a failed upload and exits 1', async () => {

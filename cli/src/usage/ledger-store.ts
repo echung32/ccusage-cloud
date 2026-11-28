@@ -44,6 +44,11 @@ export interface FileEntry {
   needsFullRead: boolean;
   /** The copy of a Codex rollout kept after a rejected switch; read while it exists. */
   preferPath?: string;
+  /**
+   * Set before an upload starts (or by `--rescan`) and cleared by the final acknowledgement, so a
+   * file stays dirty even if it later hashes to its acknowledged set (R27).
+   */
+  pending?: true;
 }
 
 /** What a deleted file leaves behind for a while, so it can be revived if it comes back. */
@@ -119,7 +124,8 @@ function isOwnedKeys(value: unknown): value is string {
  * On disk:
  * - `path` is 0 when it equals the file id, otherwise [index into `dirs`, basename].
  * - A live entry is an object; a compacted one is the tuple
- *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead, preferPath|null].
+ *   [source, path, seq, size, mtimeMs, offset, head, ackedHash, billed, ownedKeys, needsFullRead, preferPath|null],
+ *   with a trailing 1 when pending.
  * - A tombstone is [detectedAt, ownedKeys, ackedHash, seq].
  * - `rederive` (omitted when empty) lists the groups of directories with a pending ownership re-derive.
  * - Bucket counts are CHANNELS order, then requests.
@@ -136,8 +142,10 @@ interface DiskLive {
   codexState?: CodexState;
   needsFullRead?: 1;
   preferPath?: DiskPath;
+  pending?: 1;
 }
-type DiskCompact = [Source, DiskPath, number, number, number, number, string, string, number, string, 0 | 1, DiskPath | null];
+type DiskCompactBase = [Source, DiskPath, number, number, number, number, string, string, number, string, 0 | 1, DiskPath | null];
+type DiskCompact = DiskCompactBase | [...DiskCompactBase, 1];
 interface DiskLedger {
   version: typeof LEDGER_VERSION;
   redact: boolean | null;
@@ -167,7 +175,8 @@ function toDisk(state: LedgerState): DiskLedger {
     const { size, mtimeMs, offset, head } = f.cursor;
     if (f.buckets === null) {
       const prefer = f.preferPath === undefined ? null : diskPath(id, f.preferPath);
-      files[id] = [f.source, path, f.seq, size, mtimeMs, offset, head, f.ackedHash, f.billed, f.ownedKeys, f.needsFullRead ? 1 : 0, prefer];
+      const tuple: DiskCompactBase = [f.source, path, f.seq, size, mtimeMs, offset, head, f.ackedHash, f.billed, f.ownedKeys, f.needsFullRead ? 1 : 0, prefer];
+      files[id] = f.pending ? [...tuple, 1] : tuple;
       continue;
     }
     const live: DiskLive = {
@@ -184,6 +193,7 @@ function toDisk(state: LedgerState): DiskLedger {
     if (f.codexState) live.codexState = f.codexState;
     if (f.needsFullRead) live.needsFullRead = 1;
     if (f.preferPath !== undefined) live.preferPath = diskPath(id, f.preferPath);
+    if (f.pending) live.pending = 1;
     files[id] = live;
   }
   const tombstones: Record<string, [number, string, string, number]> = {};
@@ -223,8 +233,8 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
   };
   let entry: FileEntry;
   if (Array.isArray(f)) {
-    if (f.length !== 12) invalid();
-    const [source, path, seq, size, mtimeMs, offset, head, acked, billed, ownedKeys, full, prefer] = f as unknown[];
+    if (f.length !== 12 && !(f.length === 13 && f[12] === 1)) invalid();
+    const [source, path, seq, size, mtimeMs, offset, head, acked, billed, ownedKeys, full, prefer, pending] = f as unknown[];
     if (!SOURCES.includes(source) || !isCount(seq) || !isCount(billed) || (full !== 0 && full !== 1)) invalid();
     if (typeof acked !== 'string' || !HEX16.test(acked) || !isOwnedKeys(ownedKeys)) invalid();
     entry = {
@@ -239,6 +249,7 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
       needsFullRead: full === 1,
     };
     if (prefer !== null) entry.preferPath = pathFrom(prefer);
+    if (pending === 1) entry.pending = true;
   } else {
     if (!isObject(f) || !SOURCES.includes(f['source']) || !isCount(f['seq'])) invalid();
     const source = f['source'] as Source;
@@ -250,6 +261,7 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
     if (!isOwnedKeys(ownedKeys)) invalid();
     const full = f['needsFullRead'];
     if (full !== undefined && full !== 1) invalid();
+    if (f['pending'] !== undefined && f['pending'] !== 1) invalid();
     const buckets = bucketsFrom(f['buckets'], source);
     entry = {
       source,
@@ -263,6 +275,7 @@ function fileFromDisk(id: string, f: unknown, dirs: string[]): FileEntry {
       needsFullRead: full === 1,
     };
     if (f['preferPath'] !== undefined) entry.preferPath = pathFrom(f['preferPath']);
+    if (f['pending'] === 1) entry.pending = true;
     if (f['codexState'] !== undefined) {
       if (source !== 'codex' || !isCodexState(f['codexState'])) invalid();
       entry.codexState = f['codexState'];

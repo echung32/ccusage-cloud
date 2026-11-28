@@ -1,5 +1,5 @@
 import { execSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -36,28 +36,23 @@ describe('standalone bundle', () => {
     expect(output).toContain('sync');
   });
 
-  it('node cli.js sync does not crash with ERR_MODULE_NOT_FOUND', () => {
-    // sync prints "Not logged in" here, which is fine
-    // What must NOT happen is a module-not-found crash
-    let output = '';
-    try {
-      // An empty config dir and log roots: never read this machine's logs or post to its server.
-      const env = {
-        ...process.env,
-        XDG_CONFIG_HOME: join(tempDir, 'xdg'),
-        CLAUDE_CONFIG_DIR: join(tempDir, 'claude'),
-        CODEX_HOME: join(tempDir, 'codex'),
-      };
-      output = execSync('node cli.js sync', { cwd: tempDir, env }).toString();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('ERR_MODULE_NOT_FOUND') || msg.includes('Cannot find package')) {
-        throw new Error(`Bundle crashed with module-not-found:\n${msg}`);
-      }
-      // Any other non-zero exit (e.g. "Not logged in") is acceptable
-      output = msg;
-    }
-    expect(output).not.toMatch(/ERR_MODULE_NOT_FOUND/);
-    expect(output).not.toMatch(/Cannot find package/);
+  it('node cli.js sync completes a zero-upload sync', () => {
+    // A valid config and empty log roots: never reads this machine's logs or posts to its server.
+    const xdg = join(tempDir, 'xdg');
+    mkdirSync(join(xdg, 'ccusage-cloud'), { recursive: true });
+    writeFileSync(
+      join(xdg, 'ccusage-cloud', 'config.json'),
+      JSON.stringify({ serverUrl: 'http://127.0.0.1:9', token: 'cccloud_bundle' }),
+    );
+    const env = {
+      ...process.env,
+      XDG_CONFIG_HOME: xdg,
+      CLAUDE_CONFIG_DIR: join(tempDir, 'claude'),
+      CODEX_HOME: join(tempDir, 'codex'),
+      CCUSAGE_CLOUD_NO_SELF_UPDATE: '1',
+    };
+    const output = execSync('node cli.js sync', { cwd: tempDir, env }).toString();
+    expect(output).toContain('uploaded 0 bucket(s) in 0 request(s)');
+    expect(existsSync(join(xdg, 'ccusage-cloud', 'ledger.json'))).toBe(true);
   });
 });

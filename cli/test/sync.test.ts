@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config';
 import { chunkFiles, lastSyncAt, syncUsage, type SyncOpts } from '../src/sync';
 import { Ledger } from '../src/usage/ledger';
@@ -19,6 +19,7 @@ beforeEach(() => {
   logs = [];
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -112,14 +113,33 @@ describe('syncUsage', () => {
     expect(canonical(again.server)).toEqual(canonical(first.server));
   });
 
-  it('--rescan replaces an unreadable ledger instead of loading it', async () => {
+  it('--rescan re-uploads a file emptied since the last sync (R27)', async () => {
+    const path = writeClaudeFile(home, 'shrunk', { hours: 3 });
+    writeFiles(2, 2);
+    const rec = recordingFetch();
+    await syncUsage(cfg, opts(rec.fetchFn));
+    const key = rec.bodies[0]!.files.find((f) => f.buckets.length === 3)!.fileKey;
+    writeFileSync(path, '');
+    const rescan = recordingFetch([], rec.server);
+    const res = await syncUsage(cfg, opts(rescan.fetchFn, { rescan: true }));
+    expect(res.uploaded).toBe(4);
+    const sent = rescan.bodies.flatMap((b) => b.files);
+    expect(sent).toHaveLength(3);
+    for (const f of sent) expect(f.replace).toBe(true);
+    expect(sent.find((f) => f.fileKey === key)!.buckets).toEqual([]);
+    expect(rec.server.get(key)!.size).toBe(0);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+  });
+
+  it('--rescan over an unreadable ledger rebuilds and re-uploads everything', async () => {
     writeFiles(1, 2);
     const rec = recordingFetch();
     await syncUsage(cfg, opts(rec.fetchFn));
     writeFileSync(ledgerPath, '{ not json');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
     const res = await syncUsage(cfg, opts(rec.fetchFn, { rescan: true }));
     expect(res.uploaded).toBe(2);
-    expect(existsSync(`${ledgerPath}.bak`)).toBe(false);
+    expect(existsSync(`${ledgerPath}.bak`)).toBe(true);
   });
 
   it('uploads an emptied file as an empty bucket set', async () => {
@@ -183,6 +203,28 @@ describe('syncUsage', () => {
     const clean = recordingFetch();
     await syncUsage(cfg, { ...opts(clean.fetchFn, { chunkSize: 500 }), ledgerPath: join(home, 'clean', 'ledger.json') });
     expect(canonical(failing.server)).toEqual(canonical(clean.server));
+  });
+
+  it('a new file truncated after a partial upload is replaced with an empty set (R27)', async () => {
+    const path = writeClaudeFile(home, 'big', { hours: 1200 });
+    const failing = recordingFetch([200, 503, 503, 503, 503]);
+    await expect(syncUsage(cfg, opts(failing.fetchFn, { chunkSize: 500, retries: 3 }))).rejects.toThrow(/503/);
+    const key = failing.bodies[0]!.files[0]!.fileKey;
+    expect(failing.server.get(key)!.size).toBe(500);
+
+    writeFileSync(path, '');
+    const resumed = recordingFetch([], failing.server);
+    const res = await syncUsage(cfg, opts(resumed.fetchFn, { chunkSize: 500 }));
+    expect(res).toMatchObject({ uploaded: 0, chunks: 1 });
+    expect(resumed.bodies[0]!.files).toEqual([{ fileKey: key, source: 'claude', replace: true, buckets: [] }]);
+    expect(failing.server.get(key)!.size).toBe(0);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+  });
+
+  it('rejects a chunkSize that is not a positive integer', async () => {
+    for (const chunkSize of [0, -1, 1.5, Number.NaN]) {
+      await expect(syncUsage(cfg, opts(recordingFetch().fetchFn, { chunkSize }))).rejects.toThrow(/chunkSize/);
+    }
   });
 
   it('4xx not retried', async () => {
