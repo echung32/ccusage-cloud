@@ -34,11 +34,18 @@ describe('standalone bundle', () => {
   });
 
   it('node cli.js sync does not crash with ERR_MODULE_NOT_FOUND', () => {
-    // sync may print "Not logged in" or push 0 sessions — both are fine
+    // sync prints "Not logged in" here, which is fine
     // What must NOT happen is a module-not-found crash
     let output = '';
     try {
-      output = execSync('node cli.js sync', { cwd: tempDir }).toString();
+      // An empty config dir and log roots: never read this machine's logs or post to its server.
+      const env = {
+        ...process.env,
+        XDG_CONFIG_HOME: join(tempDir, 'xdg'),
+        CLAUDE_CONFIG_DIR: join(tempDir, 'claude'),
+        CODEX_HOME: join(tempDir, 'codex'),
+      };
+      output = execSync('node cli.js sync', { cwd: tempDir, env }).toString();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('ERR_MODULE_NOT_FOUND') || msg.includes('Cannot find package')) {

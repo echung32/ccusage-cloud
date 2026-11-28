@@ -8,7 +8,7 @@ describe('config', () => {
   it('round-trips a saved config', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ccusage-cloud-'));
     const path = join(dir, 'config.json');
-    const cfg: Config = { serverUrl: 'https://x.dev', token: 'cccloud_abc', ccusageBin: 'ccusage' };
+    const cfg: Config = { serverUrl: 'https://x.dev', token: 'cccloud_abc' };
 
     saveConfig(cfg, path);
     expect(loadConfig(path)).toEqual(cfg);

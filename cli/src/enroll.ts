@@ -4,7 +4,6 @@ import { saveConfig, type Config } from './config';
 export interface EnrollOpts {
   serverUrl: string;
   code: string;
-  ccusageBin?: string;
   redactProjects?: boolean;
   label?: string;
   fetchFn?: typeof fetch;
@@ -29,7 +28,6 @@ export async function enrollDevice(opts: EnrollOpts): Promise<{ token: string }>
   const cfg: Config = {
     serverUrl: opts.serverUrl,
     token,
-    ccusageBin: opts.ccusageBin ?? 'ccusage',
     redactProjects: opts.redactProjects ?? false,
   };
   saveConfig(cfg, opts.configPath);

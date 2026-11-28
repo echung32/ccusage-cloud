@@ -1,12 +1,8 @@
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig } from './config';
-import { loadSessions, type Runner } from './ccusage';
-import { diffSessions, loadState } from './state';
-import { ALL_SOURCES } from './sources';
-import { redactProjects } from './redact';
+import { loadConfig, saveConfig, type Config } from './config';
 
-const HELP = `ccusage-cloud - sync local ccusage data to a ccusage-cloud server
+const HELP = `ccusage-cloud - sync local Claude Code and Codex usage to a ccusage-cloud server
 
 Usage:
   ccusage-cloud <command> [options]
@@ -14,16 +10,14 @@ Usage:
 Commands:
   login    Save credentials for a ccusage-cloud server
   enroll   Redeem a one-time enroll code from the dashboard
-  sync     Push new/changed sessions to the server
-  status   Show server config, last sync time, and pending sessions
+  sync     Upload new or changed usage to the server
+  status   Show the server, last sync time, and usage not yet uploaded
 
 Options:
-  --server <url>      Server URL (login)
+  --server <url>      Server URL (login, enroll)
   --token <token>     Device token (login)
   --code <code>       One-time enroll code (enroll)
-  --ccusage-bin <bin> Path to the ccusage binary (login, default: ccusage)
-  --source <source>   Limit to a single source (sync, status)
-  --full              Push all sessions, not just changed ones (sync)
+  --rescan            Rebuild the local ledger from the logs and re-upload all usage (sync)
   --redact-projects   Replace project paths with opaque hashes
   -h, --help          Show this help
 
@@ -32,7 +26,13 @@ Examples:
   ccusage-cloud sync
   ccusage-cloud status`;
 
-export async function run(argv: string[], runner?: Runner): Promise<number> {
+function loggedIn(redactFlag: boolean | undefined): Config | null {
+  const cfg = loadConfig();
+  if (!cfg) return null;
+  return { ...cfg, redactProjects: redactFlag ?? cfg.redactProjects ?? false };
+}
+
+export async function run(argv: string[]): Promise<number> {
   let values, positionals;
   try {
     ({ values, positionals } = parseArgs({
@@ -42,11 +42,13 @@ export async function run(argv: string[], runner?: Runner): Promise<number> {
         token: { type: 'string' },
         server: { type: 'string' },
         code: { type: 'string' },
+        rescan: { type: 'boolean' },
+        'redact-projects': { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        // Retired with ccusage; still accepted so old enroll scripts and cron lines keep working.
         'ccusage-bin': { type: 'string' },
         source: { type: 'string' },
         full: { type: 'boolean' },
-        'redact-projects': { type: 'boolean' },
-        help: { type: 'boolean', short: 'h' },
       },
     }));
   } catch (err) {
@@ -74,7 +76,6 @@ export async function run(argv: string[], runner?: Runner): Promise<number> {
     saveConfig({
       serverUrl: values.server,
       token: values.token,
-      ccusageBin: values['ccusage-bin'] ?? 'ccusage',
       redactProjects: values['redact-projects'] ?? false,
     });
     console.log('Saved credentials.');
@@ -91,7 +92,6 @@ export async function run(argv: string[], runner?: Runner): Promise<number> {
       await enrollDevice({
         serverUrl: values.server,
         code: values.code,
-        ccusageBin: values['ccusage-bin'],
         redactProjects: values['redact-projects'] ?? false,
       });
     } catch (err) {
@@ -103,37 +103,35 @@ export async function run(argv: string[], runner?: Runner): Promise<number> {
   }
 
   if (cmd === 'sync') {
-    const cfg = loadConfig();
+    const cfg = loggedIn(values['redact-projects']);
     if (!cfg) {
       console.error('Not logged in. Run `ccusage-cloud login --server <url> --token <token>`.');
       return 1;
     }
-    const cfg2 = { ...cfg, redactProjects: values['redact-projects'] ?? cfg.redactProjects ?? false };
-    const sources = values.source ? [values.source] : [...ALL_SOURCES];
-    const { syncOnce, syncDaily } = await import('./sync');
-    const { pushed, skipped } = await syncOnce(cfg2, sources, { full: values.full ?? false, run: runner });
-    const { dailyPushed } = await syncDaily(cfg2, sources, { run: runner });
-    console.log(`Pushed ${pushed} sessions (${skipped} unchanged); ${dailyPushed} daily rows.`);
+    const { syncUsage } = await import('./sync');
+    try {
+      const { uploaded, chunks, filesRead } = await syncUsage(cfg, { rescan: values.rescan ?? false });
+      console.log(`Read ${filesRead} log file(s); uploaded ${uploaded} bucket(s) in ${chunks} request(s).`);
+    } catch (err) {
+      console.error(`Sync failed: ${(err as Error).message}`);
+      return 1;
+    }
     return 0;
   }
 
   if (cmd === 'status') {
-    const cfg = loadConfig();
+    const cfg = loggedIn(values['redact-projects']);
     if (!cfg) {
       console.error('Not logged in.');
       return 1;
     }
-    const cfg2 = { ...cfg, redactProjects: values['redact-projects'] ?? cfg.redactProjects ?? false };
-    const state = loadState();
-    const sources = values.source ? [values.source] : [...ALL_SOURCES];
-    const all = sources.flatMap((s) => loadSessions(s, cfg2.ccusageBin, runner));
-    const collected = cfg2.redactProjects ? redactProjects(all) : all;
-    const { changed } = diffSessions(collected, state);
-    const last = state.lastSyncAt ? new Date(state.lastSyncAt).toISOString() : 'never';
-    console.log(`Server:    ${cfg2.serverUrl}`);
-    console.log(`ccusage:   ${cfg2.ccusageBin}`);
-    console.log(`Last sync: ${last}`);
-    console.log(`Pending:   ${changed.length} session(s)`);
+    const { usageStatus } = await import('./sync');
+    const s = usageStatus(cfg);
+    console.log(`Server:    ${cfg.serverUrl}`);
+    console.log(`Last sync: ${s.lastSyncAt === null ? 'never' : new Date(s.lastSyncAt).toISOString()}`);
+    console.log(`Files:     ${s.files}`);
+    console.log(`Buckets:   ${s.buckets}`);
+    console.log(`Pending:   ${s.dirtyFiles} file(s)`);
     return 0;
   }
 

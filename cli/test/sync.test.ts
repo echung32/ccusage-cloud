@@ -1,98 +1,177 @@
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
-import { syncOnce } from '../src/sync';
-import type { Runner } from '../src/ccusage';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Config } from '../src/config';
-import { loadState } from '../src/state';
+import { chunkFiles, lastSyncAt, syncUsage, type SyncOpts } from '../src/sync';
+import { Ledger } from '../src/usage/ledger';
+import type { DirtyFile } from '../src/usage/ledger';
+import { canonical, logEnv, recordingFetch, writeClaudeFile, writeCodexFile } from './usage-fixtures';
 
-const cfg: Config = { serverUrl: 'https://api.example.dev', token: 'cccloud_xyz', ccusageBin: 'ccusage' };
+const cfg: Config = { serverUrl: 'https://api.example.dev', token: 'cccloud_xyz' };
 
-function fixture(n: number): string {
-  const sessions = Array.from({ length: n }, (_, i) => ({
-    sessionId: `s${i}`,
-    inputTokens: 1,
-    outputTokens: 1,
-    cacheCreationTokens: 0,
-    cacheReadTokens: 0,
-    totalTokens: 2,
-    totalCost: 0.1,
-    firstActivity: 'a',
-    lastActivity: 'b',
-    modelsUsed: [],
-    modelBreakdowns: [],
-    projectPath: '/p',
-  }));
-  return JSON.stringify({ sessions, totals: {} });
-}
-const runN = (n: number): Runner => () => fixture(n);
-const ok = () => new Response(JSON.stringify({ upserted: 1, skipped: 0 }), { status: 200 });
+let home: string;
+let ledgerPath: string;
+let logs: string[];
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'ccc-sync-'));
+  ledgerPath = join(home, 'cfg', 'ledger.json');
+  logs = [];
+});
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true });
+});
 
-function tmpState(): string {
-  return join(mkdtempSync(join(tmpdir(), 'ccc-sync-')), 'state.json');
-}
+const opts = (fetchFn: typeof fetch, extra: Partial<SyncOpts> = {}): SyncOpts => ({
+  fetchFn,
+  ledgerPath,
+  scan: { env: logEnv(home), home, log: (m) => logs.push(m) },
+  ...extra,
+});
 
-describe('syncOnce', () => {
-  it('posts changed sessions and records state; a second run skips them', async () => {
-    const statePath = tmpState();
-    const fetchFn = vi.fn(async () => ok());
-    const first = await syncOnce(cfg, ['claude'], { run: runN(1), fetchFn: fetchFn as unknown as typeof fetch, statePath });
-    expect(first).toEqual({ pushed: 1, skipped: 0, chunks: 1 });
-    expect(loadState(statePath).lastSyncAt).not.toBeNull();
+/** `n` Claude files of `hours` buckets each. */
+const writeFiles = (n: number, hours: number) => {
+  for (let i = 0; i < n; i++) writeClaudeFile(home, `s${String(i).padStart(2, '0')}`, { hours });
+};
 
-    const second = await syncOnce(cfg, ['claude'], { run: runN(1), fetchFn: fetchFn as unknown as typeof fetch, statePath });
-    expect(second).toEqual({ pushed: 0, skipped: 1, chunks: 0 });
-    expect(fetchFn).toHaveBeenCalledTimes(1); // not called again
-  });
-
-  it('--full re-sends everything regardless of state', async () => {
-    const statePath = tmpState();
-    const fetchFn = vi.fn(async () => ok());
-    await syncOnce(cfg, ['claude'], { run: runN(1), fetchFn: fetchFn as unknown as typeof fetch, statePath });
-    const full = await syncOnce(cfg, ['claude'], { run: runN(1), fetchFn: fetchFn as unknown as typeof fetch, statePath, full: true });
-    expect(full.pushed).toBe(1);
-    expect(fetchFn).toHaveBeenCalledTimes(2);
-  });
-
-  it('chunks into batches of chunkSize', async () => {
-    const statePath = tmpState();
-    const fetchFn = vi.fn(async () => ok());
-    const res = await syncOnce(cfg, ['claude'], { run: runN(3), fetchFn: fetchFn as unknown as typeof fetch, statePath, chunkSize: 2 });
-    expect(res).toEqual({ pushed: 3, skipped: 0, chunks: 2 });
-    expect(fetchFn).toHaveBeenCalledTimes(2);
-  });
-
-  it('retries 5xx then succeeds, and persists state only after success', async () => {
-    const statePath = tmpState();
-    let calls = 0;
-    const fetchFn = vi.fn(async () => {
-      calls += 1;
-      return calls === 1 ? new Response('boom', { status: 503 }) : ok();
+describe('syncUsage', () => {
+  it('uploads dirty buckets then marks clean', async () => {
+    writeFiles(2, 3);
+    writeCodexFile(home, { turns: 2 });
+    const rec = recordingFetch();
+    const first = await syncUsage(cfg, opts(rec.fetchFn));
+    expect(first).toEqual({ uploaded: 7, chunks: 1, filesRead: 3 });
+    expect(rec.urls).toEqual(['https://api.example.dev/ingest/usage']);
+    expect(rec.headers[0]!.authorization).toBe('Bearer cccloud_xyz');
+    const files = rec.bodies[0]!.files;
+    expect(files).toHaveLength(3);
+    expect(files.map((f) => f.source).sort()).toEqual(['claude', 'claude', 'codex']);
+    for (const f of files) expect(f.fileKey).toMatch(/^[0-9a-f]{16}$/);
+    const claude = files.find((f) => f.source === 'claude')!;
+    expect(claude.buckets[0]).toEqual({
+      hour: '2026-07-01T00',
+      sessionId: claude.buckets[0]!.sessionId,
+      model: 'claude-x',
+      speed: 'standard',
+      projectPath: '-Users-x-repo',
+      input: 1,
+      cacheRead: 2,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      output: 10,
+      reasoning: 0,
+      requests: 1,
+      legacyIds: [claude.buckets[0]!.sessionId],
     });
-    const res = await syncOnce(cfg, ['claude'], { run: runN(1), fetchFn: fetchFn as unknown as typeof fetch, statePath, retries: 2 });
-    expect(res.pushed).toBe(1);
-    expect(fetchFn).toHaveBeenCalledTimes(2);
-    expect(Object.keys(loadState(statePath).hashes)).toHaveLength(1);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+    expect(lastSyncAt(ledgerPath)).not.toBeNull();
+
+    const second = await syncUsage(cfg, opts(rec.fetchFn));
+    expect(second).toEqual({ uploaded: 0, chunks: 0, filesRead: 0 });
+    expect(rec.bodies).toHaveLength(1);
   });
 
-  it('does not persist hashes for a batch the server permanently rejects', async () => {
-    const statePath = tmpState();
-    const fetchFn = vi.fn(async () => new Response('nope', { status: 401 }));
-    await expect(
-      syncOnce(cfg, ['claude'], { run: runN(1), fetchFn: fetchFn as unknown as typeof fetch, statePath, retries: 2 }),
-    ).rejects.toThrow(/401/);
-    expect(fetchFn).toHaveBeenCalledTimes(1); // 4xx not retried
-    expect(loadState(statePath).hashes).toEqual({});
+  it('chunks', async () => {
+    writeFiles(12, 100);
+    const rec = recordingFetch();
+    const res = await syncUsage(cfg, opts(rec.fetchFn, { chunkSize: 500 }));
+    expect(res).toEqual({ uploaded: 1200, chunks: 3, filesRead: 12 });
+    expect(rec.bodies.map((b) => b.files.reduce((n, f) => n + f.buckets.length, 0))).toEqual([500, 500, 200]);
   });
 
-  it('redacts projectPath before push when cfg.redactProjects is set', async () => {
-    const run = () => JSON.stringify({ sessions: [{ sessionId: 's1', inputTokens: 1, outputTokens: 1, cacheCreationTokens: 0, cacheReadTokens: 0, totalTokens: 2, totalCost: 0, projectPath: '/work/secret' }] });
-    let sentBody = '';
-    const fetchFn = (async (_url: string | URL, init?: RequestInit) => { sentBody = String(init?.body ?? ''); return new Response('{}', { status: 200 }); }) as unknown as typeof fetch;
-    const cfg2 = { serverUrl: 'https://x.dev', token: 't', ccusageBin: 'ccusage', redactProjects: true };
-    await syncOnce(cfg2, ['claude'], { run, fetchFn, full: true, statePath: `${process.env.TMPDIR ?? '/tmp'}/redact-state-${Math.random()}.json` });
-    expect(sentBody).not.toContain('/work/secret');
-    expect(sentBody).toMatch(/[0-9a-f]{64}/);
+  it('partial failure converges (Review Focus 3)', async () => {
+    writeFiles(12, 100);
+    writeCodexFile(home, { turns: 3 });
+    const failing = recordingFetch([200, 503, 503, 503, 503]);
+    await expect(syncUsage(cfg, opts(failing.fetchFn, { retries: 3 }))).rejects.toThrow(/503/);
+    expect(failing.bodies).toHaveLength(5);
+    const ackedFiles = failing.bodies[0]!.files;
+    const ackedBuckets = ackedFiles.reduce((n, f) => n + f.buckets.length, 0);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(13 - ackedFiles.length);
+    expect(lastSyncAt(ledgerPath)).toBeNull();
+
+    const resumed = recordingFetch();
+    const res = await syncUsage(cfg, opts(resumed.fetchFn));
+    expect(res.uploaded).toBe(1201 - ackedBuckets);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(0);
+    for (const [k, v] of resumed.server) failing.server.set(k, v);
+
+    const cleanLedger = join(home, 'clean', 'ledger.json');
+    const clean = recordingFetch();
+    await syncUsage(cfg, { ...opts(clean.fetchFn), ledgerPath: cleanLedger });
+    expect(canonical(failing.server)).toEqual(canonical(clean.server));
+  });
+
+  it('--rescan rebuilds', async () => {
+    writeFiles(3, 4);
+    writeCodexFile(home, { turns: 2 });
+    const first = recordingFetch();
+    const a = await syncUsage(cfg, opts(first.fetchFn));
+    const again = recordingFetch();
+    const b = await syncUsage(cfg, opts(again.fetchFn, { rescan: true }));
+    expect(b).toEqual(a);
+    expect(canonical(again.server)).toEqual(canonical(first.server));
+  });
+
+  it('--rescan replaces an unreadable ledger instead of loading it', async () => {
+    writeFiles(1, 2);
+    const rec = recordingFetch();
+    await syncUsage(cfg, opts(rec.fetchFn));
+    writeFileSync(ledgerPath, '{ not json');
+    const res = await syncUsage(cfg, opts(rec.fetchFn, { rescan: true }));
+    expect(res.uploaded).toBe(2);
+    expect(existsSync(`${ledgerPath}.bak`)).toBe(false);
+  });
+
+  it('uploads an emptied file as an empty bucket set', async () => {
+    const path = writeClaudeFile(home, 'gone', { hours: 3 });
+    writeFiles(1, 2);
+    const rec = recordingFetch();
+    await syncUsage(cfg, opts(rec.fetchFn));
+    const key = rec.bodies[0]!.files.find((f) => f.buckets.length === 3)!.fileKey;
+    writeFileSync(path, '');
+    const res = await syncUsage(cfg, opts(rec.fetchFn));
+    expect(res.uploaded).toBe(0);
+    expect(res.chunks).toBe(1);
+    expect(rec.bodies[1]!.files).toEqual([{ fileKey: key, source: 'claude', buckets: [] }]);
+  });
+
+  it('4xx not retried', async () => {
+    writeFiles(1, 2);
+    const rec = recordingFetch([400]);
+    await expect(syncUsage(cfg, opts(rec.fetchFn, { retries: 3 }))).rejects.toThrow(/400/);
+    expect(rec.bodies).toHaveLength(1);
+    expect(Ledger.load(ledgerPath).stats().dirtyFiles).toBe(1);
+  });
+
+  it('redacts project paths when cfg.redactProjects is set', async () => {
+    writeClaudeFile(home, 's1', { hours: 1, cwd: '/work/secret' });
+    const rec = recordingFetch();
+    await syncUsage({ ...cfg, redactProjects: true }, opts(rec.fetchFn));
+    const body = JSON.stringify(rec.bodies[0]);
+    expect(body).not.toContain('secret');
+    expect(rec.bodies[0]!.files[0]!.buckets[0]!.projectPath).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('chunkFiles', () => {
+  const file = (n: number, key = `k${n}`): DirtyFile => ({
+    fileKey: key,
+    source: 'claude',
+    buckets: Array.from({ length: n }, () => ({}) as DirtyFile['buckets'][number]),
+  });
+  const shape = (chunks: DirtyFile[][]) => chunks.map((c) => c.map((f) => f.buckets.length));
+
+  it('packs whole files up to the limit', () => {
+    expect(shape(chunkFiles([file(3), file(2), file(4), file(1)], 5))).toEqual([[3, 2], [4, 1]]);
+  });
+  it('sends a file larger than the limit alone', () => {
+    expect(shape(chunkFiles([file(2), file(7), file(1)], 5))).toEqual([[2], [7], [1]]);
+  });
+  it('counts an empty file as one', () => {
+    expect(shape(chunkFiles([file(4), file(0), file(0)], 5))).toEqual([[4, 0], [0]]);
+  });
+  it('returns no chunks for no files', () => {
+    expect(chunkFiles([], 500)).toEqual([]);
   });
 });

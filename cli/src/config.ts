@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path';
 export interface Config {
   serverUrl: string;
   token: string;
-  ccusageBin: string;
+  /** Retired with ccusage; old configs may still carry it. */
+  ccusageBin?: string;
   redactProjects?: boolean;
 }
 
