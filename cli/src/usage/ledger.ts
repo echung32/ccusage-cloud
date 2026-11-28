@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { configDir } from '../config.js';
 import { redactPath } from '../redact.js';
 import type { CodexState } from './codex.js';
@@ -183,16 +183,36 @@ export class Ledger {
     if (entry) this.release(fileId, entry.ownedKeys);
   }
 
-  /** Live files seen later than `fileId` that own keys among these records: first-wins is out of order. */
+  /**
+   * Live files seen later than `fileId` that own keys among these records: first-wins is out of
+   * order. A tombstoned owner is never returned: within its window it stays the owner whatever its
+   * seq, so its copies stay suppressed and there is nothing to re-derive.
+   */
   laterOwners(fileId: string, records: UsageRecord[]): string[] {
     const seq = this.seqOf(fileId);
     const out = new Set<string>();
     for (const r of records) {
       if (r.source !== 'claude' || r.dedupeKey === null) continue;
       const owner = this.owners.get(hashKey(r.dedupeKey));
-      if (owner !== undefined && owner !== fileId && this.seqOf(owner) > seq) out.add(owner);
+      if (owner === undefined || owner === fileId) continue;
+      const live = this.state.files[owner];
+      if (live !== undefined && live.seq > seq) out.add(owner);
     }
     return [...out];
+  }
+
+  /** Directories with a pending ownership re-derive (R23), persisted across scans. */
+  rederiveDirs(): string[] {
+    return [...this.state.rederive];
+  }
+
+  markRederive(dir: string): void {
+    if (!this.state.rederive.includes(dir)) this.state.rederive.push(dir);
+  }
+
+  /** Called only once every live file in `dir` was read in the same re-derive pass. */
+  clearRederive(dir: string): void {
+    this.state.rederive = this.state.rederive.filter((d) => d !== dir);
   }
 
   /**
@@ -260,27 +280,32 @@ export class Ledger {
   /**
    * A file that is gone and acknowledged: the server keeps its rows, so the entry is dropped. For
    * TOMBSTONE_MS its owned keys stay owned (copies elsewhere stay suppressed) and its seq and
-   * acknowledged hash can be revived if it comes back.
+   * acknowledged hash can be revived if it comes back. Every dropped file is tombstoned, even an
+   * empty one, so a restore keeps its discovery order.
    */
   dropFile(fileId: string, now: number): void {
     const entry = this.state.files[fileId];
     if (!entry) return;
     delete this.state.files[fileId];
     this.byFileKey.delete(fileKeyOf(fileId));
-    if (entry.ownedKeys || entry.ackedHash !== EMPTY_HASH) {
-      this.state.tombstones[fileId] = {
-        detectedAt: now,
-        ownedKeys: entry.ownedKeys,
-        ackedHash: entry.ackedHash,
-        seq: entry.seq,
-      };
-    }
+    this.state.tombstones[fileId] = {
+      detectedAt: now,
+      ownedKeys: entry.ownedKeys,
+      ackedHash: entry.ackedHash,
+      seq: entry.seq,
+    };
   }
 
+  /**
+   * Drops tombstones older than TOMBSTONE_MS. One that owned keys releases them, so copies in its
+   * directory may now count: that directory is marked for a re-derive. Only Claude files own keys,
+   * and a Claude file id is its path.
+   */
   expireTombstones(now: number): void {
     for (const [id, t] of Object.entries(this.state.tombstones)) {
       if (now - t.detectedAt < TOMBSTONE_MS) continue;
       this.release(id, t.ownedKeys);
+      if (t.ownedKeys) this.markRederive(dirname(id));
       delete this.state.tombstones[id];
     }
   }

@@ -354,6 +354,7 @@ describe('Ledger', () => {
     l.markClean([fileKeyOf('C')]);
     l.compactCold(COLD_MS);
     l.markNeedsFullRead('C');
+    l.markRederive('/p');
     expect(l.file('C')!.buckets).toBeNull();
     const path = join(dir, 'nested', 'ledger.json');
     l.save(path);
@@ -366,6 +367,7 @@ describe('Ledger', () => {
     expect(back.file('C')).toEqual(l.file('C'));
     expect(back.seqOf('C')).toBe(l.seqOf('C'));
     expect(back.ownsKey('C', 'kc')).toBe(true);
+    expect(back.rederiveDirs()).toEqual(['/p']);
     const again = join(dir, 'again.json');
     back.save(again);
     expect(readFileSync(again, 'utf8')).toBe(readFileSync(path, 'utf8'));
@@ -416,6 +418,7 @@ describe('Ledger', () => {
       ['R17: a base64 cursor head', ledger({ ...good, cursor: [10, 1, 10, 'eyJ0eXBlIjoiYXNzaXN0YW50In0='] })],
       ['a tombstone without its seq', JSON.stringify({ version: 1, redact: false, nextSeq: 1, dirs: [], files: {}, tombstones: { '/p/t.jsonl': [0, ''] } })],
       ['preferPath on a claude entry', ledger({ ...good, preferPath: 0 })],
+      ['R23: a re-derive directory that is not a string', ledger(good, { rederive: [1] })],
     ];
     it.each([
       ['a live claude entry', ledger(good)],

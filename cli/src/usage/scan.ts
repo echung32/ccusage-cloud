@@ -190,37 +190,46 @@ function apply(ledger: Ledger, p: Prepared, result: ScanResult): string[] {
 }
 
 /**
- * Re-derives ownership in Claude directories where a key was released or claimed out of order:
- * every live file there is read whole, then the readable ones let go of their keys and are applied
- * in seq order. A file that can't be read keeps its flag, buckets and keys until it can.
+ * Re-derives ownership in the Claude directories marked `needsRederive` (a key was released or
+ * claimed out of order, now or in an earlier scan): every live (listed) file there is read whole,
+ * then the readable ones let go of their keys and are applied in seq order. A file that can't be
+ * read keeps its flag, buckets and keys, and its directory stays marked, so the whole directory is
+ * re-derived again on the next scan.
  */
-function rederive(ledger: Ledger, dirs: Set<string>, targets: Target[], zstd: ZstdFn | null, opts: ScanOptions, result: ScanResult): void {
+function rederive(ledger: Ledger, targets: Target[], zstd: ZstdFn | null, opts: ScanOptions, result: ScanResult): void {
+  const dirs = new Set(ledger.rederiveDirs());
+  if (dirs.size === 0) return;
   for (const id of ledger.fileIds()) {
     const entry = ledger.file(id)!;
     if (entry.source === 'claude' && dirs.has(dirname(entry.path))) ledger.markNeedsFullRead(id);
   }
   const inDirs = targets.filter((t) => t.source === 'claude' && dirs.has(dirname(t.path)));
   const prepared: Prepared[] = [];
+  const incomplete = new Set<string>();
   for (const target of bySeq(ledger, inDirs)) {
+    let p: Prepared | undefined;
     try {
-      const p = prepare(ledger, target, zstd, opts, result, true);
-      if (p) prepared.push(p);
+      p = prepare(ledger, target, zstd, opts, result, true);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
+    if (p) prepared.push(p);
+    else incomplete.add(dirname(target.path));
   }
   for (const p of prepared) ledger.releaseOwnership(p.target.fileId);
   for (const p of prepared) {
     const { source, fileId, path } = p.target;
     result.malformedRecords += ledger.replaceFile(fileId, { source, path, ...p }).malformed;
   }
+  for (const dir of dirs) if (!incomplete.has(dir)) ledger.clearRederive(dir);
 }
 
 /**
  * Reads new lines from every Claude and Codex log into the ledger, in first-sight order.
  * - Every listed file gets its seq at discovery, in sorted order, whether or not it can be read.
- * - Claude directories where ownership changed are re-derived in one pass after the main pass.
+ * - Claude directories where ownership changed (including by a tombstone expiring) are re-derived
+ *   in one pass after the main pass; one that couldn't be read completely is re-derived next scan.
  * - A file that is gone and acknowledged is dropped and tombstoned for 45 days.
  * - Acknowledged files unchanged for 7 days are compacted.
  */
@@ -229,6 +238,8 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
   const now = opts.now ?? Date.now();
   const zstd = opts.zstd === undefined ? defaultZstd() : opts.zstd;
   if (ledger.useRedactMode(opts.redact)) opts.log?.('Redaction setting changed; re-uploading usage.');
+  // First, so a directory whose keys it releases is re-derived in this scan.
+  ledger.expireTombstones(now);
   const targets: Target[] = [
     ...listLogFiles(claudeRoots(opts.env, opts.home), ['.jsonl']).map(
       (path): Target => ({ source: 'claude', fileId: path, path }),
@@ -239,17 +250,16 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
     ledger.discover(t.fileId, t.source, t.path);
   }
 
-  const dirs = new Set<string>();
   for (const target of bySeq(ledger, targets)) {
     try {
       const p = prepare(ledger, target, zstd, opts, result, false);
-      if (p) for (const dir of apply(ledger, p, result)) dirs.add(dir);
+      if (p) for (const dir of apply(ledger, p, result)) ledger.markRederive(dir);
     } catch (err) {
       result.filesSkipped++;
       opts.log?.(`Skipped ${target.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  if (dirs.size > 0) rederive(ledger, dirs, targets, zstd, opts, result);
+  rederive(ledger, targets, zstd, opts, result);
 
   // Only a file whose last path is really gone is dropped: one outside today's roots (another
   // CLAUDE_CONFIG_DIR, say) keeps its entry. One the server hasn't acknowledged waits for that.
@@ -258,7 +268,6 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
     if (present.has(fileId) || ledger.isDirty(fileId)) continue;
     if (isGone(ledger.file(fileId)!.path)) ledger.dropFile(fileId, now);
   }
-  ledger.expireTombstones(now);
   ledger.compactCold(now);
 
   if (result.zstdSkipped > 0) {

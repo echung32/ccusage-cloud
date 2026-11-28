@@ -388,6 +388,92 @@ describe('scanAll', () => {
     expect(l.file(a)).toBeUndefined();
   });
 
+  it.skipIf(!canChmod)('R23 (review 4): a re-derive that could not read every file repeats on the next scan', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    const path = join(home, 'ledger.json');
+    writeFileSync(a, `${claudeLine('x', 1)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    let l = new Ledger();
+    expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 });
+    appendFileSync(a, `${claudeLine('k', 99)}\n`); // earlier file gets a copy of b's key
+    chmodSync(b, 0o000);
+    try {
+      expect(sync(l)).toEqual({ input: 2, output: 11, requests: 2 }); // b still owns k
+    } finally {
+      chmodSync(b, 0o644);
+    }
+    l.save(path);
+    l = Ledger.load(path); // the pending re-derive survives a restart
+    expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+    expect(server.get(fileKeyOf(b))).toEqual([]);
+    expect(sync(l)).toEqual({ input: 2, output: 100, requests: 2 });
+    expect(scanAll(l, opts).filesRead).toBe(0); // the re-derive completed and was cleared
+  });
+
+  it.each([
+    ['seen after the owner', 'c.jsonl'],
+    ['seen before the owner', 'a.jsonl'],
+  ])('R24 (review 4): a tombstoned owner suppresses its copy without blocking a sibling %s', (_name, sibling) => {
+    const dir = claudeDir();
+    const owner = join(dir, 'b.jsonl');
+    const s = join(dir, sibling);
+    writeFileSync(owner, `${claudeLine('k', 10)}\n`);
+    if (sibling === 'a.jsonl') writeFileSync(s, ''); // discovered first, no usage yet
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    unlinkSync(owner);
+    sync(l);
+    expect(l.file(owner)).toBeUndefined();
+    writeFileSync(s, `${claudeLine('k', 10)}\n${claudeLine('x', 7)}\n`);
+    for (let i = 0; i < 2; i++) {
+      scanAll(l, opts);
+      upload(l);
+      expect(sumOf(server.get(fileKeyOf(s))!)).toEqual({ input: 1, output: 7, requests: 1 });
+    }
+    expect(serverTotals()).toEqual({ input: 2, output: 17, requests: 2 });
+  });
+
+  it('R24 (review 4): tombstone expiry re-derives its directory in the same scan', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(b, `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
+    const now = Date.parse('2026-11-01T00:00:00Z');
+    const l = new Ledger();
+    expect(sync(l, { ...opts, now })).toEqual({ input: 2, output: 12, requests: 2 });
+    unlinkSync(a);
+    sync(l, { ...opts, now });
+    sync(l, { ...opts, now: now + TOMBSTONE_MS - 1 });
+    expect(sumOf(server.get(fileKeyOf(b))!).output).toBe(2); // still suppressed
+    sync(l, { ...opts, now: now + TOMBSTONE_MS });
+    expect(sumOf(server.get(fileKeyOf(b))!)).toEqual({ input: 2, output: 12, requests: 2 });
+    expect(l.ownsKey(b, 'msg-k:req-k')).toBe(true);
+    expect(scanAll(l, { ...opts, now: now + TOMBSTONE_MS }).filesRead).toBe(0);
+  });
+
+  it('R24 (review 4): an empty file deleted and restored keeps its discovery order', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    const b = join(dir, 'b.jsonl');
+    writeFileSync(a, '');
+    writeFileSync(b, `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(l.seqOf(a)).toBe(0);
+    unlinkSync(a);
+    sync(l);
+    expect(l.file(a)).toBeUndefined();
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(l.seqOf(a)).toBe(0);
+    expect(l.ownsKey(a, 'msg-k:req-k')).toBe(true);
+    expect(server.get(fileKeyOf(b))).toEqual([]);
+  });
+
   it('a rewritten Claude file is reset and re-read', () => {
     const f = join(claudeDir(), 'sess-1.jsonl');
     writeFileSync(f, `${claudeLine('a', 5)}\n${claudeLine('b', 5)}\n`);
