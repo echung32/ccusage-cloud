@@ -61,9 +61,10 @@ export type ReadResult =
   | { kind: 'unchanged' }
   | { kind: 'skipped'; reason: 'zstd-unsupported' | 'error'; message?: string };
 
-type ZstdFn = (b: Buffer) => Buffer;
+export type ZstdFn = (b: Buffer) => Buffer;
 
-const defaultZstd = (): ZstdFn | null =>
+/** This Node's `zlib.zstdDecompressSync`, or null before 22.15. */
+export const defaultZstd = (): ZstdFn | null =>
   (zlib as unknown as { zstdDecompressSync?: ZstdFn }).zstdDecompressSync ?? null;
 
 function readRange(fd: number, start: number, length: number): Buffer {

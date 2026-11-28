@@ -11,6 +11,7 @@ import { ZERO_TOTALS, type TokenTotals, type UsageBucket, type UsageRecord } fro
 
 const CHANNELS = Object.keys(ZERO_TOTALS) as (keyof TokenTotals)[];
 const LEDGER_VERSION = 1;
+const HASH_BYTES = 8;
 
 type Contribution = TokenTotals & { requests: number };
 type BucketFields = Pick<UsageBucket, 'source' | 'hour' | 'sessionId' | 'model' | 'speed' | 'projectPath'>;
@@ -19,31 +20,38 @@ export interface FileEntry {
   /** The physical file last read; a Codex rollout seen elsewhere is re-read from scratch. */
   path: string;
   cursor: FileCursor;
+  /** Parser state for resuming an append; absent for `.zst` files, which are only ever read whole. */
   codexState?: CodexState;
+  /** Claude dedupe keys this file owns: 8-byte sha256 prefixes, concatenated, base64. */
+  ownedKeys: string;
   /** What this file added to each bucket, so a reset can subtract exactly that. */
   contributions: Record<string, Contribution>;
 }
 
-interface StoredBucket extends UsageBucket {
+interface Bucket extends UsageBucket {
   dirty: boolean;
+  /** The part of the totals folded in from deleted files, which no live file accounts for. */
+  frozen?: Contribution;
 }
 
-/** The first file to report a dedupe key owns it; later copies only top up its bucket. */
-interface SeenEntry {
-  fileId: string;
-  bucketKey: string;
-  tokens: TokenTotals;
+/**
+ * On disk, token counts are arrays in CHANNELS order followed by `requests`, buckets are
+ * `[tokens, requests, dirty, legacyIds, frozen?]` with their fields recovered from the key, and a
+ * file's `path` is omitted when it equals its id.
+ */
+interface DiskFile {
+  path?: string;
+  cursor: FileCursor;
+  codexState?: CodexState;
+  ownedKeys?: string;
+  contributions: Record<string, number[]>;
 }
-
-interface LedgerData {
+type DiskBucket = [number[], number, 0 | 1, string[]] | [number[], number, 0 | 1, string[], number[]];
+interface DiskLedger {
   version: typeof LEDGER_VERSION;
-  files: Record<string, FileEntry>;
-  buckets: Record<string, StoredBucket>;
-  /** Keyed by the first 16 hex characters of sha256(dedupeKey). */
-  seen: Record<string, SeenEntry>;
+  files: Record<string, DiskFile>;
+  buckets: Record<string, DiskBucket>;
 }
-
-const EMPTY_CURSOR: FileCursor = { size: 0, mtimeMs: 0, offset: 0, head: '' };
 
 export function ledgerPath(): string {
   return join(configDir(), 'ledger.json');
@@ -58,66 +66,64 @@ export function bucketKey(b: BucketFields): string {
 }
 
 function hashKey(dedupeKey: string): string {
-  return createHash('sha256').update(dedupeKey).digest('hex').slice(0, 16);
+  return createHash('sha256').update(dedupeKey).digest().subarray(0, HASH_BYTES).toString('hex');
+}
+
+function hashesOf(ownedKeys: string): string[] {
+  const buf = Buffer.from(ownedKeys, 'base64');
+  const out: string[] = [];
+  for (let i = 0; i + HASH_BYTES <= buf.length; i += HASH_BYTES) {
+    out.push(buf.subarray(i, i + HASH_BYTES).toString('hex'));
+  }
+  return out;
 }
 
 function addInto(target: TokenTotals, delta: TokenTotals, sign: 1 | -1 = 1): void {
   for (const c of CHANNELS) target[c] += sign * delta[c];
 }
 
-function emptyData(): LedgerData {
-  return { version: LEDGER_VERSION, files: {}, buckets: {}, seen: {} };
+const zeroContribution = (): Contribution => ({ ...ZERO_TOTALS, requests: 0 });
+
+function invalid(): never {
+  throw new Error('invalid ledger');
 }
 
-/**
- * On disk, `seen` is nested by owner file and bucket so that those long strings are stored once:
- * fileId → bucketKey → key hash → token counts in CHANNELS order. Flat entries would repeat them
- * for every request and make up most of the file.
- */
-type StoredSeen = Record<string, Record<string, Record<string, number[]>>>;
-
-function packSeen(seen: Record<string, SeenEntry>): StoredSeen {
-  const out: StoredSeen = {};
-  for (const [hash, entry] of Object.entries(seen)) {
-    ((out[entry.fileId] ??= {})[entry.bucketKey] ??= {})[hash] = CHANNELS.map((c) => entry.tokens[c]);
-  }
-  return out;
+function counts(value: unknown, length: number): number[] {
+  if (!Array.isArray(value) || value.length !== length) invalid();
+  if (!value.every((n) => typeof n === 'number' && Number.isFinite(n))) invalid();
+  return value as number[];
 }
 
-function unpackSeen(stored: unknown): Record<string, SeenEntry> | null {
-  if (!isObject(stored)) return null;
-  const seen: Record<string, SeenEntry> = {};
-  for (const [fileId, byBucket] of Object.entries(stored)) {
-    if (!isObject(byBucket)) return null;
-    for (const [key, byHash] of Object.entries(byBucket)) {
-      if (!isObject(byHash)) return null;
-      for (const [hash, counts] of Object.entries(byHash)) {
-        if (!Array.isArray(counts) || counts.length !== CHANNELS.length) return null;
-        if (!counts.every((n) => typeof n === 'number')) return null;
-        const tokens = Object.fromEntries(CHANNELS.map((c, i) => [c, counts[i]])) as unknown as TokenTotals;
-        seen[hash] = { fileId, bucketKey: key, tokens };
-      }
-    }
-  }
-  return seen;
+function packTokens(t: TokenTotals): number[] {
+  return CHANNELS.map((c) => t[c]);
 }
 
-function parseLedger(value: unknown): LedgerData | null {
-  if (!isObject(value) || value['version'] !== LEDGER_VERSION) return null;
-  const { files, buckets } = value;
-  if (!isObject(files) || !isObject(buckets)) return null;
-  const seen = unpackSeen(value['seen']);
-  if (seen === null) return null;
-  return {
-    version: LEDGER_VERSION,
-    files: files as Record<string, FileEntry>,
-    buckets: buckets as Record<string, StoredBucket>,
-    seen,
-  };
+function unpackTokens(value: unknown): TokenTotals {
+  const a = counts(value, CHANNELS.length);
+  return Object.fromEntries(CHANNELS.map((c, i) => [c, a[i]])) as unknown as TokenTotals;
+}
+
+function packContribution(c: Contribution): number[] {
+  return [...packTokens(c), c.requests];
+}
+
+function unpackContribution(value: unknown): Contribution {
+  const a = counts(value, CHANNELS.length + 1);
+  return { ...unpackTokens(a.slice(0, CHANNELS.length)), requests: a[CHANNELS.length]! };
+}
+
+function fieldsOf(key: string): BucketFields {
+  const f: unknown = JSON.parse(key);
+  if (!Array.isArray(f) || f.length !== 6 || !f.every((s) => typeof s === 'string')) invalid();
+  const [source, hour, sessionId, model, speed, projectPath] = f as string[];
+  return { source, hour, sessionId, model, speed, projectPath } as BucketFields;
 }
 
 export class Ledger {
-  private data: LedgerData = emptyData();
+  private files: Record<string, FileEntry> = {};
+  private buckets: Record<string, Bucket> = {};
+  /** Claude dedupe key hash → the file that owns it, rebuilt from every file's `ownedKeys`. */
+  private owners = new Map<string, string>();
 
   /** A missing file is an empty ledger; a corrupt one is moved to `.bak` and replaced by an empty one. */
   static load(path: string): Ledger {
@@ -128,21 +134,73 @@ export class Ledger {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return new Ledger();
       throw err;
     }
-    let data: LedgerData | null;
     try {
-      data = parseLedger(JSON.parse(text));
+      return Ledger.fromDisk(JSON.parse(text));
     } catch {
-      data = null;
+      const backup = `${path}.bak`;
+      renameSync(path, backup);
+      console.warn(`Usage ledger ${path} is unreadable; moved it to ${backup} and starting a full rescan.`);
+      return new Ledger();
     }
-    if (data) {
-      const ledger = new Ledger();
-      ledger.data = data;
-      return ledger;
+  }
+
+  private static fromDisk(value: unknown): Ledger {
+    if (!isObject(value) || value['version'] !== LEDGER_VERSION) invalid();
+    const { files, buckets } = value;
+    if (!isObject(files) || !isObject(buckets)) invalid();
+    const ledger = new Ledger();
+    for (const [id, f] of Object.entries(files)) {
+      if (!isObject(f) || !isObject(f['cursor']) || !isObject(f['contributions'])) invalid();
+      const ownedKeys = typeof f['ownedKeys'] === 'string' ? f['ownedKeys'] : '';
+      const entry: FileEntry = {
+        path: typeof f['path'] === 'string' ? f['path'] : id,
+        cursor: f['cursor'] as unknown as FileCursor,
+        ownedKeys,
+        contributions: Object.fromEntries(
+          Object.entries(f['contributions']).map(([k, c]) => [k, unpackContribution(c)]),
+        ),
+      };
+      if (isObject(f['codexState'])) entry.codexState = f['codexState'] as unknown as CodexState;
+      ledger.files[id] = entry;
+      for (const hash of hashesOf(ownedKeys)) if (!ledger.owners.has(hash)) ledger.owners.set(hash, id);
     }
-    const backup = `${path}.bak`;
-    renameSync(path, backup);
-    console.warn(`Usage ledger ${path} is unreadable; moved it to ${backup} and starting a full rescan.`);
-    return new Ledger();
+    for (const [key, b] of Object.entries(buckets)) {
+      if (!Array.isArray(b) || (b.length !== 4 && b.length !== 5)) invalid();
+      const [tokens, requests, dirty, legacyIds, frozen] = b as unknown[];
+      if (typeof requests !== 'number' || !Array.isArray(legacyIds)) invalid();
+      const bucket: Bucket = {
+        ...fieldsOf(key),
+        tokens: unpackTokens(tokens),
+        requests,
+        legacyIds: legacyIds.filter((s): s is string => typeof s === 'string'),
+        dirty: dirty === 1,
+      };
+      if (frozen !== undefined) bucket.frozen = unpackContribution(frozen);
+      ledger.buckets[key] = bucket;
+    }
+    return ledger;
+  }
+
+  private toDisk(): DiskLedger {
+    const files: Record<string, DiskFile> = {};
+    for (const [id, f] of Object.entries(this.files)) {
+      const disk: DiskFile = {
+        cursor: f.cursor,
+        contributions: Object.fromEntries(
+          Object.entries(f.contributions).map(([k, c]) => [k, packContribution(c)]),
+        ),
+      };
+      if (f.path !== id) disk.path = f.path;
+      if (f.codexState) disk.codexState = f.codexState;
+      if (f.ownedKeys) disk.ownedKeys = f.ownedKeys;
+      files[id] = disk;
+    }
+    const buckets: Record<string, DiskBucket> = {};
+    for (const [key, b] of Object.entries(this.buckets)) {
+      const base: DiskBucket = [packTokens(b.tokens), b.requests, b.dirty ? 1 : 0, b.legacyIds];
+      buckets[key] = b.frozen ? [...base, packContribution(b.frozen)] : base;
+    }
+    return { version: LEDGER_VERSION, files, buckets };
   }
 
   /** Writes a temp file and renames it over `path`, which is atomic on every platform. */
@@ -150,7 +208,7 @@ export class Ledger {
     mkdirSync(dirname(path), { recursive: true });
     const tmp = `${path}.${process.pid}.tmp`;
     try {
-      writeFileSync(tmp, JSON.stringify({ ...this.data, seen: packSeen(this.data.seen) }), { mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify(this.toDisk()), { mode: 0o600 });
       chmodSync(tmp, 0o600);
       renameSync(tmp, path);
     } catch (err) {
@@ -160,50 +218,95 @@ export class Ledger {
   }
 
   file(fileId: string): FileEntry | undefined {
-    return this.data.files[fileId];
+    return this.files[fileId];
   }
 
-  /** Takes back everything the file contributed and forgets the dedupe keys it owned. */
+  fileIds(): string[] {
+    return Object.keys(this.files);
+  }
+
+  /** Whether `fileId` already owns this Claude dedupe key from an earlier read. */
+  ownsKey(fileId: string, dedupeKey: string): boolean {
+    return this.owners.get(hashKey(dedupeKey)) === fileId;
+  }
+
+  /** Takes back everything the file contributed and releases the dedupe keys it owned. */
   resetFile(fileId: string): void {
-    const entry = this.data.files[fileId];
+    const entry = this.files[fileId];
     if (!entry) return;
     for (const [key, contribution] of Object.entries(entry.contributions)) {
-      const bucket = this.data.buckets[key];
+      const bucket = this.buckets[key];
       if (!bucket) continue;
       addInto(bucket.tokens, contribution, -1);
       bucket.requests -= contribution.requests;
       bucket.dirty = true;
     }
-    for (const [hash, seen] of Object.entries(this.data.seen)) {
-      if (seen.fileId === fileId) delete this.data.seen[hash];
-    }
-    delete this.data.files[fileId];
+    this.removeEntry(fileId, entry);
   }
 
-  addRecords(fileId: string, filePath: string, records: UsageRecord[], redact: boolean): void {
-    for (const record of records) {
-      const encoded = encodeProjectPath(record.cwd);
-      const fields: BucketFields = {
-        source: record.source,
-        hour: hourOf(record.timestampMs),
-        sessionId: record.sessionId,
-        model: record.model,
-        speed: record.speed,
-        // An unknown project stays '' rather than becoming the hash of ''.
-        projectPath: redact && encoded ? redactPath(encoded) : encoded,
-      };
-      const key = bucketKey(fields);
-      if (record.dedupeKey !== null) {
-        const hash = hashKey(record.dedupeKey);
-        const seen = this.data.seen[hash];
-        if (seen) {
-          this.topUp(seen, record.tokens);
-          continue;
-        }
-        this.data.seen[hash] = { fileId, bucketKey: key, tokens: { ...record.tokens } };
-      }
-      this.credit(fileId, filePath, key, fields, record);
+  /**
+   * For a file that is gone: its contributions become part of each bucket's frozen base, so the
+   * totals stay as they are and nothing is marked dirty. A deleted file can't be resumed or
+   * forked, so its dedupe keys are released.
+   */
+  freezeFile(fileId: string): void {
+    const entry = this.files[fileId];
+    if (!entry) return;
+    for (const [key, contribution] of Object.entries(entry.contributions)) {
+      const bucket = this.buckets[key];
+      if (!bucket) continue;
+      const frozen = (bucket.frozen ??= zeroContribution());
+      addInto(frozen, contribution);
+      frozen.requests += contribution.requests;
     }
+    this.removeEntry(fileId, entry);
+  }
+
+  /** Drops clean buckets that no live file contributes to: they can't change, and the server has them. */
+  prune(): number {
+    const live = new Set<string>();
+    for (const entry of Object.values(this.files)) for (const key in entry.contributions) live.add(key);
+    let dropped = 0;
+    for (const [key, bucket] of Object.entries(this.buckets)) {
+      if (bucket.dirty || live.has(key)) continue;
+      delete this.buckets[key];
+      dropped++;
+    }
+    return dropped;
+  }
+
+  /**
+   * Claude records sharing a dedupe key within this read are merged by the maximum of each
+   * channel (streamed blocks of one message). A key that an earlier read already owns is skipped
+   * entirely: the first file wins.
+   */
+  addRecords(fileId: string, filePath: string, records: UsageRecord[], redact: boolean): void {
+    const merged = new Map<string, UsageRecord>();
+    const toCredit: UsageRecord[] = [];
+    for (const record of records) {
+      if (record.source !== 'claude' || record.dedupeKey === null) {
+        toCredit.push(record);
+        continue;
+      }
+      const hash = hashKey(record.dedupeKey);
+      if (this.owners.has(hash)) continue;
+      const first = merged.get(hash);
+      if (first) {
+        for (const c of CHANNELS) first.tokens[c] = Math.max(first.tokens[c], record.tokens[c]);
+        continue;
+      }
+      const copy = { ...record, tokens: { ...record.tokens } };
+      merged.set(hash, copy);
+      toCredit.push(copy);
+    }
+    for (const record of toCredit) this.credit(fileId, filePath, record, redact);
+    if (merged.size === 0) return;
+    const entry = this.entry(fileId, filePath);
+    for (const hash of merged.keys()) this.owners.set(hash, fileId);
+    entry.ownedKeys = Buffer.concat([
+      Buffer.from(entry.ownedKeys, 'base64'),
+      Buffer.from([...merged.keys()].join(''), 'hex'),
+    ]).toString('base64');
   }
 
   setCursor(fileId: string, path: string, cursor: FileCursor, codexState?: CodexState): void {
@@ -215,33 +318,60 @@ export class Ledger {
   }
 
   dirtyBuckets(): UsageBucket[] {
-    return Object.values(this.data.buckets)
+    return Object.values(this.buckets)
       .filter((b) => b.dirty)
-      .map(({ dirty: _dirty, ...b }) => ({ ...b, tokens: { ...b.tokens }, legacyIds: [...b.legacyIds] }));
+      .map(({ dirty: _dirty, frozen: _frozen, ...b }) => ({
+        ...b,
+        tokens: { ...b.tokens },
+        legacyIds: [...b.legacyIds],
+      }));
   }
 
   markClean(keys: string[]): void {
     for (const key of keys) {
-      const bucket = this.data.buckets[key];
+      const bucket = this.buckets[key];
       if (bucket) bucket.dirty = false;
     }
   }
 
   stats(): { files: number; buckets: number; dirty: number } {
-    const buckets = Object.values(this.data.buckets);
+    const buckets = Object.values(this.buckets);
     return {
-      files: Object.keys(this.data.files).length,
+      files: Object.keys(this.files).length,
       buckets: buckets.length,
       dirty: buckets.filter((b) => b.dirty).length,
     };
   }
 
   private entry(fileId: string, path: string): FileEntry {
-    return (this.data.files[fileId] ??= { path, cursor: { ...EMPTY_CURSOR }, contributions: {} });
+    return (this.files[fileId] ??= {
+      path,
+      cursor: { size: 0, mtimeMs: 0, offset: 0, head: '' },
+      ownedKeys: '',
+      contributions: {},
+    });
   }
 
-  private credit(fileId: string, filePath: string, key: string, fields: BucketFields, record: UsageRecord): void {
-    const bucket = (this.data.buckets[key] ??= {
+  private removeEntry(fileId: string, entry: FileEntry): void {
+    for (const hash of hashesOf(entry.ownedKeys)) {
+      if (this.owners.get(hash) === fileId) this.owners.delete(hash);
+    }
+    delete this.files[fileId];
+  }
+
+  private credit(fileId: string, filePath: string, record: UsageRecord, redact: boolean): void {
+    const encoded = encodeProjectPath(record.cwd);
+    const fields: BucketFields = {
+      source: record.source,
+      hour: hourOf(record.timestampMs),
+      sessionId: record.sessionId,
+      model: record.model,
+      speed: record.speed,
+      // An unknown project stays '' rather than becoming the hash of ''.
+      projectPath: redact && encoded ? redactPath(encoded) : encoded,
+    };
+    const key = bucketKey(fields);
+    const bucket = (this.buckets[key] ??= {
       ...fields,
       tokens: { ...ZERO_TOTALS },
       requests: 0,
@@ -255,27 +385,8 @@ export class Ledger {
       if (!bucket.legacyIds.includes(id)) bucket.legacyIds.push(id);
     }
     const contributions = this.entry(fileId, filePath).contributions;
-    const contribution = (contributions[key] ??= { ...ZERO_TOTALS, requests: 0 });
+    const contribution = (contributions[key] ??= zeroContribution());
     addInto(contribution, record.tokens);
     contribution.requests += record.requests;
-  }
-
-  /** A duplicate adds only what it has beyond the stored tokens, to the owner's bucket and contribution. */
-  private topUp(seen: SeenEntry, tokens: TokenTotals): void {
-    const excess = { ...ZERO_TOTALS };
-    let any = false;
-    for (const c of CHANNELS) {
-      excess[c] = Math.max(0, tokens[c] - seen.tokens[c]);
-      if (excess[c] > 0) any = true;
-    }
-    if (!any) return;
-    addInto(seen.tokens, excess);
-    const bucket = this.data.buckets[seen.bucketKey];
-    if (bucket) {
-      addInto(bucket.tokens, excess);
-      bucket.dirty = true;
-    }
-    const contribution = this.data.files[seen.fileId]?.contributions[seen.bucketKey];
-    if (contribution) addInto(contribution, excess);
   }
 }

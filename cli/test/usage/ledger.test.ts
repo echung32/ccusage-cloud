@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +18,7 @@ afterEach(() => {
 });
 
 const CURSOR: FileCursor = { size: 1, mtimeMs: 1, offset: 1, head: '' };
+const AT = '2026-07-24T10:00:00Z';
 
 function rec(over: Omit<Partial<UsageRecord>, 'tokens'> & { at: string; tokens?: Partial<TokenTotals> }): UsageRecord {
   const { at, tokens, ...rest } = over;
@@ -93,32 +94,41 @@ describe('Ledger', () => {
     expect(l.stats().buckets).toBe(4);
   });
 
-  it('claude dedupe keeps max', () => {
+  it('claude dedupe keeps the max within one read', () => {
     const l = new Ledger();
-    l.addRecords('A', '/p/a.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'm1:r1', tokens: { output: 10 } })], false);
-    l.addRecords('B', '/p/b.jsonl', [
-      rec({ at: '2026-07-24T10:00:00Z', sessionId: 's2', dedupeKey: 'm1:r1', tokens: { output: 15, input: 3 } }),
+    l.addRecords('A', '/p/a.jsonl', [
+      rec({ at: AT, dedupeKey: 'm1:r1', tokens: { output: 10, input: 3 } }),
+      rec({ at: AT, dedupeKey: 'm1:r1', tokens: { output: 15 } }),
     ], false);
-    const buckets = l.dirtyBuckets();
-    expect(buckets).toHaveLength(1);
-    expect(buckets[0]!.sessionId).toBe('s1'); // original owner's bucket
-    expect(buckets[0]!.tokens).toEqual({ ...ZERO_TOTALS, output: 15, input: 3 });
-    expect(buckets[0]!.requests).toBe(1);
-    expect(l.file('A')!.contributions[bucketKey(buckets[0]!)]).toEqual({ ...ZERO_TOTALS, output: 15, input: 3, requests: 1 });
-    expect(l.file('B')).toBeUndefined();
+    const [b] = l.dirtyBuckets();
+    expect(b!.tokens).toEqual({ ...ZERO_TOTALS, output: 15, input: 3 });
+    expect(b!.requests).toBe(1);
+    expect(l.ownsKey('A', 'm1:r1')).toBe(true);
   });
 
-  it('a smaller duplicate adds nothing and leaves the bucket clean', () => {
+  it('claude dedupe across files: the first file wins', () => {
     const l = new Ledger();
-    l.addRecords('A', '/p/a.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'k', tokens: { output: 10 } })], false);
+    l.addRecords('A', '/p/a.jsonl', [rec({ at: AT, dedupeKey: 'm1:r1', tokens: { output: 10 } })], false);
     l.markClean(l.dirtyBuckets().map(bucketKey));
-    l.addRecords('B', '/p/b.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'k', tokens: { output: 4 } })], false);
-    expect(l.stats().dirty).toBe(0);
+    l.addRecords('B', '/p/b.jsonl', [
+      rec({ at: AT, sessionId: 's2', dedupeKey: 'm1:r1', tokens: { output: 15 } }),
+    ], false);
+    expect(l.stats()).toEqual({ files: 1, buckets: 1, dirty: 0 });
+    expect(l.ownsKey('B', 'm1:r1')).toBe(false);
   });
 
-  it('resetFile subtracts', () => {
+  it('codex keys are not deduped', () => {
     const l = new Ledger();
-    l.addRecords('A', '/p/a.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'k', tokens: { input: 5, output: 7 } })], false);
+    const codex = { at: AT, source: 'codex', dedupeKey: 'resp-1', tokens: { output: 5 } } as const;
+    l.addRecords('A', '/c/a.jsonl', [rec(codex)], false);
+    l.addRecords('B', '/c/b.jsonl', [rec(codex)], false);
+    expect(l.dirtyBuckets()[0]!.tokens.output).toBe(10);
+    expect(l.file('A')!.ownedKeys).toBe('');
+  });
+
+  it('resetFile subtracts and releases owned keys', () => {
+    const l = new Ledger();
+    l.addRecords('A', '/p/a.jsonl', [rec({ at: AT, dedupeKey: 'k', tokens: { input: 5, output: 7 } })], false);
     l.setCursor('A', '/p/a.jsonl', CURSOR);
     l.markClean(l.dirtyBuckets().map(bucketKey));
     expect(l.stats().dirty).toBe(0);
@@ -127,17 +137,42 @@ describe('Ledger', () => {
     expect(b!.tokens).toEqual(ZERO_TOTALS);
     expect(b!.requests).toBe(0);
     expect(l.file('A')).toBeUndefined();
-    // The owner's seen entries were dropped, so the same key counts in full again.
-    l.addRecords('B', '/p/b.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'k', tokens: { output: 3 } })], false);
+    l.addRecords('B', '/p/b.jsonl', [rec({ at: AT, dedupeKey: 'k', tokens: { output: 3 } })], false);
     expect(l.dirtyBuckets()[0]!.tokens.output).toBe(3);
+  });
+
+  it('freezeFile keeps totals, leaves buckets clean and releases keys', () => {
+    const l = new Ledger();
+    l.addRecords('A', '/p/a.jsonl', [rec({ at: AT, dedupeKey: 'ka', tokens: { output: 7 } })], false);
+    l.addRecords('B', '/p/b.jsonl', [rec({ at: AT, dedupeKey: 'kb', tokens: { output: 2 } })], false);
+    l.markClean(l.dirtyBuckets().map(bucketKey));
+    l.freezeFile('A');
+    expect(l.file('A')).toBeUndefined();
+    expect(l.ownsKey('A', 'ka')).toBe(false);
+    expect(l.stats()).toEqual({ files: 1, buckets: 1, dirty: 0 });
+    // B still contributes, so prune keeps the bucket; a later append includes the frozen part.
+    expect(l.prune()).toBe(0);
+    l.addRecords('B', '/p/b.jsonl', [rec({ at: AT, dedupeKey: 'kb2', tokens: { output: 1 } })], false);
+    expect(l.dirtyBuckets()[0]!.tokens.output).toBe(10);
+    // Resetting B takes back only B's part.
+    l.resetFile('B');
+    expect(l.dirtyBuckets()[0]!.tokens.output).toBe(7);
+  });
+
+  it('prune drops clean buckets without live contributions, and keeps dirty ones', () => {
+    const l = new Ledger();
+    l.addRecords('A', '/p/a.jsonl', [rec({ at: AT, tokens: { output: 7 } })], false);
+    l.freezeFile('A');
+    expect(l.prune()).toBe(0); // still dirty: not uploaded yet
+    expect(l.dirtyBuckets()[0]!.tokens.output).toBe(7);
+    l.markClean(l.dirtyBuckets().map(bucketKey));
+    expect(l.prune()).toBe(1);
+    expect(l.stats()).toEqual({ files: 0, buckets: 0, dirty: 0 });
   });
 
   it('redacts the encoded project path and keeps unknown projects empty', () => {
     const l = new Ledger();
-    l.addRecords('A', '/p/a.jsonl', [
-      rec({ at: '2026-07-24T10:00:00Z' }),
-      rec({ at: '2026-07-24T10:00:00Z', cwd: '' }),
-    ], true);
+    l.addRecords('A', '/p/a.jsonl', [rec({ at: AT }), rec({ at: AT, cwd: '' })], true);
     const paths = l.dirtyBuckets().map((b) => b.projectPath).sort();
     expect(paths).toEqual(['', redactPath('-Users-x-repo')].sort());
     expect(redactPath('-Users-x-repo')).toMatch(/^[0-9a-f]{64}$/);
@@ -145,8 +180,13 @@ describe('Ledger', () => {
 
   it('persist round-trip', () => {
     const l = new Ledger();
-    l.addRecords('A', '/p/a.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'k', tokens: { input: 5 } })], false);
+    l.addRecords('A', '/p/a.jsonl', [rec({ at: AT, dedupeKey: 'k', tokens: { input: 5 } })], false);
     l.setCursor('A', '/p/a.jsonl', CURSOR);
+    l.addRecords('codex:u', '/c/r.jsonl', [rec({ at: AT, source: 'codex', tokens: { output: 2 } })], false);
+    l.setCursor('codex:u', '/c/r.jsonl', CURSOR, { sessionId: 'u' } as never);
+    l.addRecords('D', '/p/d.jsonl', [rec({ at: AT, tokens: { input: 1 } })], false);
+    l.markClean(l.dirtyBuckets().filter((b) => b.source === 'codex').map(bucketKey));
+    l.freezeFile('D'); // leaves a frozen part in A's bucket
     const path = join(dir, 'nested', 'ledger.json');
     l.save(path);
     if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -154,9 +194,13 @@ describe('Ledger', () => {
     expect(back.dirtyBuckets()).toEqual(l.dirtyBuckets());
     expect(back.stats()).toEqual(l.stats());
     expect(back.file('A')).toEqual(l.file('A'));
-    // Seen entries survive: the duplicate adds nothing.
-    back.addRecords('B', '/p/b.jsonl', [rec({ at: '2026-07-24T10:00:00Z', dedupeKey: 'k', tokens: { input: 5 } })], false);
-    expect(back.dirtyBuckets()[0]!.tokens.input).toBe(5);
+    expect(back.file('codex:u')).toEqual(l.file('codex:u'));
+    const again = join(dir, 'again.json');
+    back.save(again);
+    expect(readFileSync(again, 'utf8')).toBe(readFileSync(path, 'utf8'));
+    // Owned keys survive: the duplicate adds nothing.
+    back.addRecords('B', '/p/b.jsonl', [rec({ at: AT, dedupeKey: 'k', tokens: { input: 5 } })], false);
+    expect(back.dirtyBuckets().find((b) => b.source === 'claude')!.tokens.input).toBe(6);
   });
 
   it('missing ledger loads empty', () => {
@@ -177,7 +221,8 @@ describe('Ledger', () => {
   it('valid JSON of the wrong shape is corrupt too', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const path = join(dir, 'ledger.json');
-    writeFileSync(path, JSON.stringify({ version: 1, files: {}, buckets: {}, seen: { f: { b: { h: [1] } } } }));
+    const key = bucketKey({ source: 'claude', hour: 'h', sessionId: 's', model: 'm', speed: 'standard', projectPath: '' });
+    writeFileSync(path, JSON.stringify({ version: 1, files: {}, buckets: { [key]: [[1], 0, 0, []] } }));
     expect(Ledger.load(path).stats()).toEqual({ files: 0, buckets: 0, dirty: 0 });
     expect(existsSync(`${path}.bak`)).toBe(true);
   });
