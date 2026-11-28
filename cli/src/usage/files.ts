@@ -1,0 +1,151 @@
+import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import * as zlib from 'node:zlib';
+
+const HEAD_BYTES = 64;
+const UUID_TAIL = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function claudeRoots(env: NodeJS.ProcessEnv = process.env, home = ''): string[] {
+  const configured = env.CLAUDE_CONFIG_DIR?.trim();
+  const bases = configured
+    ? configured
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+    : [join(home, '.claude'), join(home, '.config', 'claude')];
+  return bases.map((b) => join(b, 'projects'));
+}
+
+export function codexRoots(env: NodeJS.ProcessEnv = process.env, home = ''): string[] {
+  const base = env.CODEX_HOME ?? join(home, '.codex');
+  return [join(base, 'sessions'), join(base, 'archived_sessions')];
+}
+
+function walk(dir: string, exts: string[], out: string[]): void {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return; // missing or unreadable
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walk(full, exts, out);
+    else if (entry.isFile() && exts.some((e) => entry.name.endsWith(e))) out.push(full);
+  }
+}
+
+export function listLogFiles(roots: string[], exts: string[]): string[] {
+  const out: string[] = [];
+  for (const root of roots) walk(root, exts, out);
+  return out.sort();
+}
+
+export function codexRolloutId(path: string): string | null {
+  const stem = basename(path).replace(/\.jsonl(\.zst)?$/, '');
+  return UUID_TAIL.exec(stem)?.[1] ?? null;
+}
+
+export interface FileCursor {
+  size: number;
+  mtimeMs: number;
+  offset: number;
+  /** First min(64, size) bytes of the file, base64. */
+  head: string;
+}
+
+export type ReadResult =
+  | { kind: 'append'; lines: string[]; cursor: FileCursor }
+  | { kind: 'full'; lines: string[]; cursor: FileCursor }
+  | { kind: 'unchanged' }
+  | { kind: 'skipped'; reason: 'zstd-unsupported' | 'error'; message?: string };
+
+type ZstdFn = (b: Buffer) => Buffer;
+
+const defaultZstd = (): ZstdFn | null =>
+  (zlib as unknown as { zstdDecompressSync?: ZstdFn }).zstdDecompressSync ?? null;
+
+function readRange(fd: number, start: number, length: number): Buffer {
+  const buf = Buffer.alloc(length);
+  let filled = 0;
+  while (filled < length) {
+    const n = readSync(fd, buf, filled, length - filled, start + filled);
+    if (n === 0) break;
+    filled += n;
+  }
+  return filled === length ? buf : buf.subarray(0, filled);
+}
+
+/** Complete lines of `buf` (CR stripped) and the byte count they consume. */
+function splitComplete(buf: Buffer): { lines: string[]; consumed: number } {
+  const end = buf.lastIndexOf(0x0a);
+  if (end < 0) return { lines: [], consumed: 0 };
+  const lines = buf
+    .subarray(0, end)
+    .toString('utf8')
+    .split('\n')
+    .map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  return { lines, consumed: end + 1 };
+}
+
+export function readNewLines(
+  path: string,
+  prev: FileCursor | null,
+  zstd: ZstdFn | null = defaultZstd(),
+): ReadResult {
+  let fd: number | null = null;
+  try {
+    const st = statSync(path);
+    if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return { kind: 'unchanged' };
+
+    if (path.endsWith('.zst')) {
+      if (!zstd) return { kind: 'skipped', reason: 'zstd-unsupported' };
+      fd = openSync(path, 'r');
+      const compressed = readRange(fd, 0, st.size);
+      const { lines } = splitComplete(zstd(compressed));
+      return {
+        kind: 'full',
+        lines,
+        cursor: {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          offset: st.size,
+          head: compressed.subarray(0, HEAD_BYTES).toString('base64'),
+        },
+      };
+    }
+
+    fd = openSync(path, 'r');
+    const head = readRange(fd, 0, Math.min(HEAD_BYTES, st.size));
+    let kind: 'append' | 'full' = 'full';
+    let start = 0;
+    if (prev && st.size >= prev.offset) {
+      const prevHead = Buffer.from(prev.head, 'base64');
+      if (head.subarray(0, prevHead.length).equals(prevHead)) {
+        kind = 'append';
+        start = prev.offset;
+      }
+    }
+    const { lines, consumed } = splitComplete(readRange(fd, start, st.size - start));
+    return {
+      kind,
+      lines,
+      cursor: {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        offset: start + consumed,
+        head: head.toString('base64'),
+      },
+    };
+  } catch (err) {
+    return { kind: 'skipped', reason: 'error', message: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
