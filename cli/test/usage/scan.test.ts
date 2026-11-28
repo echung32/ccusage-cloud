@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
@@ -102,7 +102,7 @@ describe('scanAll', () => {
     const third = claudeLine('c', 300);
     writeFileSync(f, `${claudeLine('a', 1)}\n${claudeLine('b', 20)}\n${third.slice(0, 30)}`);
     const l = new Ledger();
-    expect(scanAll(l, opts)).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0 });
+    expect(scanAll(l, opts)).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 });
     upload(l);
     expect(serverTotals()).toEqual({ input: 2, output: 21, requests: 2 });
     appendFileSync(f, `${third.slice(30)}\n`);
@@ -140,7 +140,7 @@ describe('scanAll', () => {
     const l = new Ledger();
     expect(sync(l)).toEqual({ input: 2, output: 7, requests: 2 });
     unlinkSync(gone);
-    expect(scanAll(l, opts)).toEqual({ filesRead: 0, filesSkipped: 0, zstdSkipped: 0 });
+    expect(scanAll(l, opts)).toEqual({ filesRead: 0, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 });
     expect(l.stats()).toEqual({ files: 1, buckets: 1, dirtyFiles: 0 });
     expect(l.file(gone)).toBeUndefined();
     // The live file appends to the same bucket key: the server total includes both files.
@@ -201,6 +201,104 @@ describe('scanAll', () => {
     expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
     writeFileSync(a, `${claudeLine('y', 1)}\n`);
     expect(sync(l)).toEqual({ input: 3, output: 13, requests: 3 });
+  });
+
+  it('C2 (review 2): an owner deleted just before a redaction change keeps its copy suppressed', () => {
+    const dir = claudeDir();
+    const a = join(dir, 'a.jsonl');
+    writeFileSync(a, `${claudeLine('k', 10)}\n`);
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 2, output: 12, requests: 2 });
+    unlinkSync(a);
+    expect(sync(l, { ...opts, redact: true })).toEqual({ input: 2, output: 12, requests: 2 });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'C3 (review 2): a sibling unreadable during the owner rewrite is re-read once it is readable',
+    () => {
+      const dir = claudeDir();
+      const a = join(dir, 'a.jsonl');
+      const b = join(dir, 'b.jsonl');
+      writeFileSync(a, `${claudeLine('k', 10)}\n`);
+      writeFileSync(b, `${claudeLine('k', 10)}\n${claudeLine('x', 2)}\n`);
+      const l = new Ledger();
+      sync(l);
+      writeFileSync(a, `${claudeLine('y', 1)}\n`);
+      chmodSync(b, 0o000);
+      try {
+        sync(l);
+        expect(l.file(b)!.needsFullRead).toBe(true);
+      } finally {
+        chmodSync(b, 0o644);
+      }
+      expect(sync(l)).toEqual({ input: 3, output: 13, requests: 3 });
+      expect(l.file(b)!.needsFullRead).toBe(false);
+    },
+  );
+
+  it('rebuild reorder (review 2): a later, lexically earlier copy never takes over on a rebuild', () => {
+    const dir = claudeDir();
+    writeFileSync(join(dir, 'b.jsonl'), `${claudeLine('k', 10)}\n`);
+    const l = new Ledger();
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    writeFileSync(join(dir, 'a.jsonl'), `${claudeLine('k', 10)}\n`);
+    expect(sync(l)).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(sync(l, { ...opts, redact: true })).toEqual({ input: 1, output: 10, requests: 1 });
+    expect([...server.values()].flat().every((b) => /^[0-9a-f]{64}$/.test(b.projectPath))).toBe(true);
+  });
+
+  it('deleted pending (review 2): a redaction change keeps a deleted file’s unacknowledged usage', () => {
+    const a = join(claudeDir(), 'a.jsonl');
+    writeFileSync(a, `${claudeLine('a', 10)}\n`);
+    const l = new Ledger();
+    scanAll(l, opts); // not uploaded
+    unlinkSync(a);
+    scanAll(l, opts);
+    expect(sync(l, { ...opts, redact: true })).toEqual({ input: 1, output: 10, requests: 1 });
+    expect(server.get(fileKeyOf(a))![0]!.projectPath).toMatch(/^[0-9a-f]{64}$/);
+    scanAll(l, { ...opts, redact: true });
+    expect(l.file(a)).toBeUndefined(); // dropped once acknowledged
+  });
+
+  it('R12: a file whose usage disappears uploads an empty replacement', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 10)}\n`);
+    const l = new Ledger();
+    sync(l);
+    writeFileSync(f, '{"type":"user"}\n');
+    scanAll(l, opts);
+    expect(l.dirtyFiles()).toEqual([{ fileKey: fileKeyOf(f), source: 'claude', buckets: [] }]);
+    upload(l);
+    expect(serverTotals()).toEqual({ input: 0, output: 0, requests: 0 });
+    expect(l.stats().dirtyFiles).toBe(0);
+  });
+
+  it('R16: a compacted file that changes is re-read whole', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 10)}\n`);
+    const later = Date.now() + 8 * 24 * 60 * 60 * 1000;
+    const l = new Ledger();
+    scanAll(l, { ...opts, now: later });
+    expect(l.file(f)!.buckets).not.toBeNull(); // not acknowledged yet
+    upload(l);
+    scanAll(l, { ...opts, now: later });
+    expect(l.file(f)!.buckets).toBeNull();
+    expect(l.stats()).toEqual({ files: 1, buckets: 0, dirtyFiles: 0 });
+    expect(scanAll(l, { ...opts, now: later }).filesRead).toBe(0); // still compared by cursor
+    appendFileSync(f, `${claudeLine('b', 5)}\n`);
+    expect(sync(l, { ...opts, now: later })).toEqual({ input: 2, output: 15, requests: 2 });
+    expect(l.file(f)!.buckets).not.toBeNull();
+  });
+
+  it('I2 (review 2): a record that cannot be bucketed is skipped and counted, never thrown', () => {
+    const f = join(claudeDir(), 'a.jsonl');
+    writeFileSync(f, `${claudeLine('a', 10, '+010000-01-01T00:00:00.000Z')}\n${claudeLine('b', 3)}\n`);
+    const l = new Ledger();
+    expect(scanAll(l, opts)).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 1 });
+    upload(l);
+    expect(serverTotals()).toEqual({ input: 1, output: 3, requests: 1 });
+    expect(logs.some((m) => m.includes('out-of-range'))).toBe(true);
   });
 
   it('a rewritten Claude file is reset and re-read', () => {
@@ -310,6 +408,20 @@ describe('scanAll', () => {
     expect(serverTotals()).toEqual({ input: 200, output: 20, requests: 2 });
   });
 
+  it.skipIf(!zstdCompress)('C4 (review 2): a redaction rebuild keeps the baseline and rejects the prefix again', () => {
+    const plain = join(sessionsDir(), `${STEM}.jsonl`);
+    const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
+    writeFileSync(plain, codexLines(2));
+    setMtime(plain, 1_000_000);
+    const l = new Ledger();
+    sync(l);
+    writeFileSync(zst, zstdCompress!(Buffer.from(codexLines(1))));
+    setMtime(zst, 2_000_000);
+    sync(l);
+    expect(sync(l, { ...opts, redact: true })).toEqual({ input: 200, output: 20, requests: 2 });
+    expect(l.file(`codex:${UUID}`)!.path).toBe(plain);
+  });
+
   it.skipIf(!zstdCompress)('C4: a newer zst → plain copy with fewer tokens does not replace the rollout', () => {
     const plain = join(sessionsDir(), `${STEM}.jsonl`);
     const zst = join(sessionsDir(), `${STEM}.jsonl.zst`);
@@ -349,7 +461,7 @@ describe('scanAll', () => {
     setMtime(plain, 1_000_000);
     setMtime(zst, 2_000_000); // newer, but unreadable here
     const l = new Ledger();
-    expect(scanAll(l, { ...opts, zstd: null })).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0 });
+    expect(scanAll(l, { ...opts, zstd: null })).toEqual({ filesRead: 1, filesSkipped: 0, zstdSkipped: 0, malformedRecords: 0 });
     expect(l.file(`codex:${UUID}`)!.path).toBe(plain);
     upload(l);
     expect(serverTotals()).toEqual({ input: 200, output: 20, requests: 2 });
@@ -362,7 +474,7 @@ describe('scanAll', () => {
     writeFileSync(join(sessions, `rollout-2026-07-24T10-00-00-${UUID.replace(/b$/, 'c')}.jsonl.zst`), 'x');
     writeFileSync(join(sessions, `rollout-2026-07-24T10-00-00-${UUID.replace(/b$/, 'd')}.jsonl.zst`), 'x');
     const l = new Ledger();
-    expect(scanAll(l, { ...opts, zstd: null })).toEqual({ filesRead: 0, filesSkipped: 2, zstdSkipped: 2 });
+    expect(scanAll(l, { ...opts, zstd: null })).toEqual({ filesRead: 0, filesSkipped: 2, zstdSkipped: 2, malformedRecords: 0 });
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatch(/2 .*zst/);
   });
@@ -376,7 +488,7 @@ describe('scanAll', () => {
     writeFileSync(join(sessions, `${STEM}.jsonl.zst`), 'not zstd');
     const l = new Ledger();
     const result = scanAll(l, { ...opts, zstd: () => { throw new Error('bad frame'); } });
-    expect(result).toEqual({ filesRead: 2, filesSkipped: 1, zstdSkipped: 0 });
+    expect(result).toEqual({ filesRead: 2, filesSkipped: 1, zstdSkipped: 0, malformedRecords: 0 });
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain('bad frame');
   });

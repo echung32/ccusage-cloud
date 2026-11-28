@@ -462,6 +462,12 @@ function codexSpeed(serviceTier: unknown): Speed {
 }
 
 const SPEEDS: readonly unknown[] = ['standard', 'fast', 'ultrafast'];
+/** The largest |ms| a JS Date can hold. */
+const MAX_TIME_MS = 8.64e15;
+
+function isTimeMs(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= MAX_TIME_MS;
+}
 
 function isStoredUsage(value: unknown): value is CodexTokenUsage {
   return (
@@ -474,7 +480,7 @@ function isStoredUsage(value: unknown): value is CodexTokenUsage {
 function isStoredRequest(value: unknown): boolean {
   return (
     isObject(value) &&
-    Number.isFinite(value['timestampMs']) &&
+    isTimeMs(value['timestampMs']) &&
     typeof value['model'] === 'string' &&
     SPEEDS.includes(value['speed']) &&
     isStoredUsage(value['usage'])
@@ -497,11 +503,11 @@ export function isCodexState(value: unknown): value is CodexState {
     (s['lastCumulativeUsage'] === null || isStoredUsage(s['lastCumulativeUsage'])) &&
     Array.isArray(starts) &&
     starts.every((x) => typeof x === 'string') &&
-    (s['latestCumulativeAtMs'] === null || Number.isFinite(s['latestCumulativeAtMs'])) &&
+    (s['latestCumulativeAtMs'] === null || isTimeMs(s['latestCumulativeAtMs'])) &&
     (pending === null || (Array.isArray(pending) && pending.every(isStoredRequest))) &&
     typeof s['requestLedgerActive'] === 'boolean' &&
-    Number.isFinite(s['malformedRecords']) &&
+    Number.isSafeInteger(s['malformedRecords']) &&
     typeof s['suppressingForkCopies'] === 'boolean' &&
-    Number.isFinite(s['forkCopyAnchorMs'])
+    isTimeMs(s['forkCopyAnchorMs'])
   );
 }

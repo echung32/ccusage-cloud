@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { redactPath } from '../../src/redact.js';
 import { initialCodexState } from '../../src/usage/codex.js';
 import type { FileCursor } from '../../src/usage/files.js';
-import { bucketKey, fileKeyOf, hourOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
+import { bucketKey, COLD_MS, fileKeyOf, hourOf, Ledger, TOMBSTONE_MS } from '../../src/usage/ledger.js';
 import { encodeProjectPath, legacyIdsFor } from '../../src/usage/project.js';
 import { ZERO_TOTALS, type Source, type TokenTotals, type UsageRecord } from '../../src/usage/types.js';
 
@@ -43,7 +43,7 @@ function put(l: Ledger, fileId: string, records: UsageRecord[], source: Source =
 
 /** Sums one channel over every live file's buckets. */
 const sum = (l: Ledger, c: keyof TokenTotals = 'output') =>
-  l.fileIds().reduce((n, id) => n + Object.values(l.file(id)!.buckets).reduce((m, b) => m + b.tokens[c], 0), 0);
+  l.fileIds().reduce((n, id) => n + Object.values(l.file(id)!.buckets ?? {}).reduce((m, b) => m + b.tokens[c], 0), 0);
 
 describe('project', () => {
   it('encodeProjectPath', () => {
@@ -165,10 +165,14 @@ describe('Ledger', () => {
     put(l, 'codex:u', [rec({ source: 'codex', tokens: { output: 10 } })], 'codex', '/c/a.jsonl');
     l.markClean([fileKeyOf('codex:u')]);
     const smaller = { source: 'codex' as const, path: '/c/a.jsonl.zst', records: [rec({ source: 'codex', tokens: { output: 4 } })], cursor: CURSOR };
-    expect(l.replaceFile('codex:u', smaller, true)).toBe(false);
+    expect(l.replaceFile('codex:u', smaller, true).applied).toBe(false);
     expect(l.file('codex:u')!.path).toBe('/c/a.jsonl');
     expect(l.stats().dirtyFiles).toBe(0);
-    expect(l.replaceFile('codex:u', { ...smaller, records: [rec({ source: 'codex', tokens: { output: 10 } })] }, true)).toBe(true);
+    // The baseline survives compaction.
+    l.compactCold(Number.MAX_SAFE_INTEGER);
+    expect(l.file('codex:u')!.buckets).toBeNull();
+    expect(l.replaceFile('codex:u', smaller, true).applied).toBe(false);
+    expect(l.replaceFile('codex:u', { ...smaller, records: [rec({ source: 'codex', tokens: { output: 10 } })] }, true).applied).toBe(true);
     expect(l.file('codex:u')!.path).toBe('/c/a.jsonl.zst');
     expect(l.stats().dirtyFiles).toBe(0); // same buckets
   });
@@ -197,14 +201,94 @@ describe('Ledger', () => {
     expect(paths).toEqual(['', redactPath('-Users-x-repo')].sort());
   });
 
-  it('a changed redaction mode drops every live entry', () => {
+  it('a changed redaction mode keeps entries, flags them and re-keys pending plaintext at once', () => {
     const l = new Ledger();
     expect(l.useRedactMode(false)).toBe(false);
-    put(l, 'A', [rec({ dedupeKey: 'k', tokens: { output: 1 } })]);
+    put(l, 'A', [rec({ dedupeKey: 'k', tokens: { output: 1 } }), rec({ cwd: '', tokens: { output: 2 } })]);
     expect(l.useRedactMode(false)).toBe(false);
+    expect(l.file('A')!.needsFullRead).toBe(false);
     expect(l.useRedactMode(true)).toBe(true);
-    expect(l.stats()).toEqual({ files: 0, buckets: 0, dirtyFiles: 0 });
-    expect(l.ownsKey('A', 'k')).toBe(false);
+    expect(l.file('A')!.needsFullRead).toBe(true);
+    expect(l.ownsKey('A', 'k')).toBe(true);
+    expect(l.dirtyFiles()[0]!.buckets.map((b) => b.projectPath).sort()).toEqual(['', redactPath('-Users-x-repo')].sort());
+    // The re-keyed set equals what a redacted read produces.
+    put(l, 'A', [rec({ dedupeKey: 'k', tokens: { output: 1 } }), rec({ cwd: '', tokens: { output: 2 } })]);
+    expect(l.file('A')!.needsFullRead).toBe(false);
+    expect(l.dirtyFiles()[0]!.buckets.map((b) => b.projectPath).sort()).toEqual(['', redactPath('-Users-x-repo')].sort());
+  });
+
+  it('R12: dirty is the current set against the acknowledged one', () => {
+    const l = new Ledger();
+    put(l, 'A', []);
+    expect(l.isDirty('A')).toBe(false); // nothing to mirror yet
+    put(l, 'A', [rec({ tokens: { output: 1 } })]);
+    expect(l.isDirty('A')).toBe(true);
+    l.markClean([fileKeyOf('A')]);
+    expect(l.isDirty('A')).toBe(false);
+    put(l, 'A', []);
+    expect(l.dirtyFiles()).toEqual([{ fileKey: fileKeyOf('A'), source: 'claude', buckets: [] }]);
+    put(l, 'A', [rec({ tokens: { output: 1 } })]); // back to the acknowledged set
+    expect(l.isDirty('A')).toBe(false);
+  });
+
+  it('R13: files keep their first-sight order', () => {
+    const l = new Ledger();
+    put(l, 'B', []);
+    put(l, 'A', []);
+    put(l, 'B', [rec({ tokens: { output: 1 } })]);
+    expect([l.seqOf('B'), l.seqOf('A'), l.seqOf('new')]).toEqual([0, 1, Number.POSITIVE_INFINITY]);
+  });
+
+  it('R16: compacts only acknowledged, unflagged files untouched for 7 days', () => {
+    const l = new Ledger();
+    const mtimeMs = Date.parse('2026-07-24T00:00:00Z');
+    const cursor = { ...CURSOR, mtimeMs };
+    l.replaceFile('A', { source: 'claude', path: '/p/A.jsonl', records: [rec({ dedupeKey: 'k', tokens: { output: 1 } })], cursor });
+    l.replaceFile('B', { source: 'claude', path: '/p/B.jsonl', records: [rec({ tokens: { output: 1 } })], cursor });
+    l.markClean([fileKeyOf('A')]);
+    expect(l.compactCold(mtimeMs + COLD_MS - 1)).toBe(0);
+    expect(l.compactCold(mtimeMs + COLD_MS)).toBe(1); // B is still dirty
+    expect(l.file('A')!.buckets).toBeNull();
+    expect(l.file('A')!.billed).toBe(1);
+    expect(l.ownsKey('A', 'k')).toBe(true);
+    expect(() => l.appendFile('A', { records: [], cursor })).toThrow();
+    expect(l.stats()).toEqual({ files: 2, buckets: 1, dirtyFiles: 1 });
+  });
+
+  it('I2: a record whose time cannot be bucketed is skipped and counted', () => {
+    const l = new Ledger();
+    const bad = { ...rec({ tokens: { output: 5 } }), timestampMs: 1e20 };
+    const late = rec({ at: '+010000-01-01T00:00:00Z', tokens: { output: 5 } });
+    expect(l.replaceFile('A', { source: 'claude', path: '/p/A.jsonl', records: [bad, late, rec({ tokens: { output: 1 } })], cursor: CURSOR }).malformed).toBe(2);
+    expect(sum(l)).toBe(1);
+  });
+
+  it('R16 size: 3 years of cold Codex rollouts stay under 3 MB', () => {
+    const l = new Ledger();
+    l.useRedactMode(false);
+    const start = Date.parse('2026-01-01T00:00:00Z');
+    for (let day = 0; day < 3 * 365; day++) {
+      for (let n = 0; n < 10; n++) {
+        const at = start + day * 86_400_000 + n * 3_600_000;
+        const uuid = `0199a1b2-c3d4-7e5f-8a9b-${String(day * 10 + n).padStart(12, '0')}`;
+        const stamp = new Date(at).toISOString().slice(0, 19).replace(/:/g, '-');
+        const id = `codex:${uuid}`;
+        const path = join('/Users/someone/.codex/archived_sessions', `rollout-${stamp}-${uuid}.jsonl.zst`);
+        l.replaceFile(id, {
+          source: 'codex',
+          path,
+          records: [rec({ at: new Date(at).toISOString(), source: 'codex', sessionId: uuid, model: 'gpt-6.2-sol', cwd: '/Users/someone/work/repo', tokens: { input: 52_000, cacheRead: 410_000, output: 3_100, reasoning: 900 } })],
+          cursor: { size: 48_213, mtimeMs: at + 0.123, offset: 48_213, head: '' },
+        });
+        l.markClean([fileKeyOf(id)]);
+      }
+    }
+    expect(l.compactCold(start + 4 * 365 * 86_400_000)).toBe(10_950);
+    const path = join(dir, 'ledger.json');
+    l.save(path);
+    const bytes = statSync(path).size;
+    expect(bytes).toBeLessThan(3_000_000);
+    expect(Ledger.load(path).stats()).toEqual({ files: 10_950, buckets: 0, dirtyFiles: 0 });
   });
 
   it('persist round-trip', () => {
@@ -221,6 +305,11 @@ describe('Ledger', () => {
     l.markClean([fileKeyOf('codex:u')]);
     put(l, 'D', [rec({ dedupeKey: 'kd', tokens: { input: 1 } })]);
     l.dropFile('D', 123);
+    l.replaceFile('C', { source: 'claude', path: '/p/C.jsonl', records: [rec({ dedupeKey: 'kc', tokens: { output: 3 } })], cursor: { ...CURSOR, mtimeMs: 0 } });
+    l.markClean([fileKeyOf('C')]);
+    l.compactCold(COLD_MS);
+    l.markNeedsFullRead('C');
+    expect(l.file('C')!.buckets).toBeNull();
     const path = join(dir, 'nested', 'ledger.json');
     l.save(path);
     if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -229,6 +318,9 @@ describe('Ledger', () => {
     expect(back.stats()).toEqual(l.stats());
     expect(back.file('A')).toEqual(l.file('A'));
     expect(back.file('codex:u')).toEqual(l.file('codex:u'));
+    expect(back.file('C')).toEqual(l.file('C'));
+    expect(back.seqOf('C')).toBe(l.seqOf('C'));
+    expect(back.ownsKey('C', 'kc')).toBe(true);
     const again = join(dir, 'again.json');
     back.save(again);
     expect(readFileSync(again, 'utf8')).toBe(readFileSync(path, 'utf8'));
@@ -255,21 +347,41 @@ describe('Ledger', () => {
 
   describe('inconsistent ledgers are rebuilt', () => {
     const key = bucketKey({ source: 'claude', hour: 'h', sessionId: 's', model: 'm', speed: 'standard', projectPath: '' });
-    const good = { source: 'claude', cursor: [10, 1, 10, ''], buckets: { [key]: [0, 0, 0, 0, 1, 0, 1] } };
-    const cases: [string, unknown][] = [
-      ['a short count array', { ...good, buckets: { [key]: [1] } }],
-      ['an offset past the size', { ...good, cursor: [10, 1, 11, ''] }],
-      ['a bucket of another source', { ...good, source: 'codex' }],
-      ['a malformed codexState', { ...good, source: 'codex', buckets: {}, codexState: {} }],
-      ['ownedKeys that are not whole hashes', { ...good, ownedKeys: 'AAAA' }],
-      ['an unknown speed', { ...good, buckets: { [key.replace('standard', 'warp')]: [0, 0, 0, 0, 1, 0, 1] } }],
+    const acked = '0123456789abcdef';
+    const good = { source: 'claude', path: 0, seq: 0, cursor: [10, 1, 10, ''], acked, buckets: { [key]: [0, 0, 0, 0, 1, 0, 1] } };
+    const codexGood = { ...good, source: 'codex', buckets: {}, codexState: initialCodexState() };
+    const pending = { timestampMs: 1e20, model: 'm', speed: 'standard', usage: { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 2 } };
+    const compact = ['claude', 0, 0, 10, 1, 10, '', acked, 5, '', 0];
+    const ledger = (files: unknown, extra: object = {}) =>
+      JSON.stringify({ version: 1, redact: false, nextSeq: 1, dirs: [], files: { '/p/a.jsonl': files }, tombstones: {}, ...extra });
+    const cases: [string, string][] = [
+      ['a short count array', ledger({ ...good, buckets: { [key]: [1] } })],
+      ['an offset past the size', ledger({ ...good, cursor: [10, 1, 11, ''] })],
+      ['a bucket of another source', ledger({ ...good, source: 'codex' })],
+      ['a malformed codexState', ledger({ ...codexGood, codexState: {} })],
+      ['C5: buckets that are an array', ledger({ ...good, buckets: [] })],
+      ['I2: a codexState time outside the Date range', ledger({ ...codexGood, codexState: { ...initialCodexState(), unreportedRequests: [pending] } })],
+      ['ownedKeys that are not whole hashes', ledger({ ...good, ownedKeys: 'AAAA' })],
+      ['an unknown speed', ledger({ ...good, buckets: { [key.replace('standard', 'warp')]: [0, 0, 0, 0, 1, 0, 1] } })],
+      ['a seq at or past nextSeq', ledger({ ...good, seq: 1 })],
+      ['a path into a missing dir', ledger({ ...good, path: [3, 'a.jsonl'] })],
+      ['a short compact tuple', ledger(compact.slice(0, 10))],
+      ['I1: an unknown redaction mode with files', ledger(good, { redact: null })],
     ];
-    it.each(cases)('%s', (_name, file) => {
+    it.each([
+      ['a live claude entry', ledger(good)],
+      ['a live codex entry', ledger(codexGood)],
+      ['a compact entry', ledger(compact)],
+    ])('control: %s loads', (_name, text) => {
+      const path = join(dir, 'ledger.json');
+      writeFileSync(path, text);
+      expect(Ledger.load(path).stats().files).toBe(1);
+      expect(existsSync(`${path}.bak`)).toBe(false);
+    });
+    it.each(cases)('%s', (_name, text) => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const path = join(dir, 'ledger.json');
-      writeFileSync(path, JSON.stringify({ version: 1, redact: false, files: { '/p/a.jsonl': good }, tombstones: {} }));
-      expect(Ledger.load(path).stats().files).toBe(1); // the control case loads
-      writeFileSync(path, JSON.stringify({ version: 1, redact: false, files: { '/p/a.jsonl': file }, tombstones: {} }));
+      writeFileSync(path, text);
       expect(Ledger.load(path).stats()).toEqual({ files: 0, buckets: 0, dirtyFiles: 0 });
       expect(existsSync(`${path}.bak`)).toBe(true);
     });
