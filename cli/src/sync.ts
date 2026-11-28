@@ -129,15 +129,26 @@ export const MAX_REQUEST_BYTES = 900_000;
 /** `{"files":[` plus `]}`: a request's bytes outside its entries. */
 const REQUEST_ENVELOPE_BYTES = Buffer.byteLength(JSON.stringify({ files: [] }));
 
-/** An upper bound on an entry's bytes outside its buckets: widest rev, seg, segs and hash. */
-function entryHeaderBytes(file: DirtyFile): number {
+/** What a run's request bodies carry besides the buckets: its rev, and each file's hash. */
+export interface WireContext {
+  rev: number;
+  hashOf: (file: DirtyFile) => string;
+}
+
+/** The widest rev and hash, for packing without a run's actual values. */
+const WIDEST_WIRE: WireContext = { rev: Number.MAX_SAFE_INTEGER, hashOf: () => 'f'.repeat(64) };
+
+/** An upper bound on an entry's bytes outside its buckets: its actual rev and hash, widest seg and segs. */
+function entryHeaderBytes(file: DirtyFile, wire: WireContext): number {
   const widest = Number.MAX_SAFE_INTEGER;
-  return Buffer.byteLength(
-    JSON.stringify({ fileKey: file.fileKey, source: file.source, rev: widest, hash: 'f'.repeat(64), seg: widest, segs: widest, buckets: [] }),
-  );
+  return Buffer.byteLength(JSON.stringify(toWire({ file, seg: widest, segs: widest, buckets: [] }, wire.rev, wire.hashOf(file))));
 }
 
 const bucketBytes = (b: UsageBucket) => Buffer.byteLength(JSON.stringify(wireBucket(b)));
+
+/** The exact bytes of a request holding only this segment. */
+const loneRequestBytes = (segment: Segment, wire: WireContext) =>
+  Buffer.byteLength(JSON.stringify({ files: [toWire(segment, wire.rev, wire.hashOf(segment.file))] }));
 
 /** A segment with an upper bound on its serialized entry's bytes. */
 interface Sized {
@@ -148,17 +159,21 @@ interface Sized {
 /**
  * Splits a file, in order, into segments of at most `chunkSize` buckets whose entry fits a request
  * of `maxBytes` alone; a bucket is never split. An empty file is one empty segment.
+ *
+ * Sizes are upper-bound estimates. A bucket the estimate puts over the budget on its own becomes a
+ * segment by itself, and it's rejected only if the exact request holding it is over the budget.
  */
-function segmentsOf(file: DirtyFile, chunkSize: number, maxBytes: number): Sized[] {
-  const header = entryHeaderBytes(file);
-  const parts: Array<{ buckets: UsageBucket[]; bytes: number }> = [];
+function segmentsOf(file: DirtyFile, chunkSize: number, maxBytes: number, wire: WireContext): Sized[] {
+  const header = entryHeaderBytes(file, wire);
+  const parts: Array<{ buckets: UsageBucket[]; bytes: number; lone?: true }> = [];
   let current = { buckets: [] as UsageBucket[], bytes: header };
   for (const b of file.buckets) {
     const size = bucketBytes(b);
     if (REQUEST_ENVELOPE_BYTES + header + size > maxBytes) {
-      throw new Error(
-        `a usage bucket of file ${file.fileKey} is ${size} bytes, over the ${maxBytes}-byte request budget`,
-      );
+      if (current.buckets.length > 0) parts.push(current);
+      parts.push({ buckets: [b], bytes: header + size, lone: true });
+      current = { buckets: [], bytes: header };
+      continue;
     }
     const grown = current.bytes + size + (current.buckets.length > 0 ? 1 : 0);
     if (current.buckets.length > 0 && (current.buckets.length === chunkSize || REQUEST_ENVELOPE_BYTES + grown > maxBytes)) {
@@ -169,8 +184,27 @@ function segmentsOf(file: DirtyFile, chunkSize: number, maxBytes: number): Sized
       current.bytes = grown;
     }
   }
-  parts.push(current);
-  return parts.map((p, seg) => ({ segment: { file, seg, segs: parts.length, buckets: p.buckets }, bytes: p.bytes }));
+  if (current.buckets.length > 0 || parts.length === 0) parts.push(current);
+  return parts.map((p, seg) => {
+    const segment = { file, seg, segs: parts.length, buckets: p.buckets };
+    if (p.lone) {
+      const exact = loneRequestBytes(segment, wire);
+      if (exact > maxBytes) {
+        throw new Error(
+          `a usage bucket of file ${file.fileKey} needs a ${exact}-byte request, over the ${maxBytes}-byte request budget`,
+        );
+      }
+    }
+    // A lone segment's estimate is over the budget, so packing gives it a request of its own.
+    return { segment, bytes: p.bytes };
+  });
+}
+
+export interface ChunkOpts {
+  /** The byte budget per request body; defaults to MAX_REQUEST_BYTES. */
+  maxBytes?: number;
+  /** The run's rev and hashes, for exact sizes; defaults to the widest possible. */
+  wire?: WireContext;
 }
 
 /**
@@ -180,13 +214,15 @@ function segmentsOf(file: DirtyFile, chunkSize: number, maxBytes: number): Sized
  * A request never holds two segments of one file (R34): a segment that isn't its file's last is
  * full by count or by bytes, so the next segment of that file can't join its request.
  */
-export function chunkFiles(files: DirtyFile[], chunkSize: number, maxBytes = MAX_REQUEST_BYTES): Segment[][] {
+export function chunkFiles(files: DirtyFile[], chunkSize: number, opts: ChunkOpts = {}): Segment[][] {
   assertChunkSize(chunkSize);
+  const maxBytes = opts.maxBytes ?? MAX_REQUEST_BYTES;
+  const wire = opts.wire ?? WIDEST_WIRE;
   const chunks: Segment[][] = [];
   let current: Segment[] = [];
   let size = 0;
   let bytes = REQUEST_ENVELOPE_BYTES;
-  for (const { segment, bytes: entryBytes } of files.flatMap((f) => segmentsOf(f, chunkSize, maxBytes))) {
+  for (const { segment, bytes: entryBytes } of files.flatMap((f) => segmentsOf(f, chunkSize, maxBytes, wire))) {
     const n = Math.max(1, segment.buckets.length);
     if (current.length > 0 && (size + n > chunkSize || bytes + 1 + entryBytes > maxBytes)) {
       chunks.push(current);
@@ -318,7 +354,8 @@ export async function syncUsage(
   const rejected = new Set<string>();
   let uploaded = 0;
   let chunks = 0;
-  for (const chunk of chunkFiles(dirty, chunkSize)) {
+  const wire: WireContext = { rev, hashOf: (f) => hashes.get(f.fileKey)! };
+  for (const chunk of chunkFiles(dirty, chunkSize, { wire })) {
     const segments = chunk.filter((s) => !rejected.has(s.file.fileKey));
     if (segments.length === 0) continue;
     const body = { files: segments.map((s) => toWire(s, rev, hashes.get(s.file.fileKey)!)) };

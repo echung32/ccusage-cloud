@@ -94,6 +94,37 @@ app.post("/ingest/daily", deviceAuth, async (c) => {
   return c.json({ upserted });
 });
 
+/**
+ * Reads a request body as UTF-8 text, or returns null as soon as it passes `max` bytes. The
+ * stream is then cancelled, so an oversized upload is never buffered whole.
+ */
+async function readCapped(
+  stream: ReadableStream<Uint8Array> | null,
+  max: number,
+): Promise<string | null> {
+  if (stream === null) return "";
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 // The CLI's own reader: per-file, rev-tagged hourly buckets (R31).
 app.post("/ingest/usage", deviceAuth, async (c) => {
   const rl = await rateLimit(
@@ -103,18 +134,17 @@ app.post("/ingest/usage", deviceAuth, async (c) => {
     60,
   );
   if (!rl.ok) return c.json({ error: "rate limited" }, 429);
-  // R35: the body is bound to D1 as one string, so cap it before reading, then by its real size.
+  // R35: the body is bound to D1 as one string, so cap it by its declared size before reading,
+  // and by its real size while reading.
   const declared = Number(c.req.header("content-length"));
   if (declared > MAX_USAGE_BODY_BYTES) {
     return c.json({ error: "payload too large" }, 413);
   }
-  const raw = await c.req.arrayBuffer();
-  if (raw.byteLength > MAX_USAGE_BODY_BYTES) {
-    return c.json({ error: "payload too large" }, 413);
-  }
+  const text = await readCapped(c.req.raw.body, MAX_USAGE_BODY_BYTES);
+  if (text === null) return c.json({ error: "payload too large" }, 413);
   let body: unknown = null;
   try {
-    body = JSON.parse(new TextDecoder().decode(raw));
+    body = JSON.parse(text);
   } catch {
     // Invalid JSON fails validation below.
   }

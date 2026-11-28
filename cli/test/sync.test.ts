@@ -729,12 +729,45 @@ describe('chunkFiles', () => {
   it('packs small files after a byte-split segment only while the budget allows', () => {
     const one = bodyBytes(chunkFiles([file(1, 'a', 500)], 500)[0]!);
     // Room for two such files per request, not three (the packer's estimate runs ~80 bytes over each entry).
-    const chunks = chunkFiles([file(1, 'a', 500), file(1, 'b', 500), file(1, 'c', 500)], 500, 2 * one + 250);
+    const chunks = chunkFiles([file(1, 'a', 500), file(1, 'b', 500), file(1, 'c', 500)], 500, { maxBytes: 2 * one + 250 });
     expect(shape(chunks)).toEqual([['a:1', 'b:1'], ['c:1']]);
   });
 
-  it('throws on a single bucket over the byte budget', () => {
-    expect(() => chunkFiles([file(1, 'huge', MAX_REQUEST_BYTES)], 500)).toThrow(/over the 900000-byte request budget/);
+  describe('a single bucket at the byte budget', () => {
+    const wire = { rev: 1_795_000_000_000_123, hashOf: () => '0123456789abcdef' };
+    const exact = (chunk: Segment[]) =>
+      Buffer.byteLength(JSON.stringify({ files: chunk.map((s) => toWire(s, wire.rev, wire.hashOf())) }));
+    /** The path length that makes bucket `at` of an `n`-bucket file exactly `bytes` in a request of its own. */
+    const pathFor = (bytes: number, n: number, at: number) => {
+      const probe = { fileKey: 'edge', source: 'claude' as const, buckets: file(n, 'edge').buckets };
+      const seg = { file: probe, seg: at, segs: n, buckets: [probe.buckets[at]!] };
+      return 8 + bytes - exact([seg]);
+    };
+    const withPath = (n: number, at: number, path: number): DirtyFile => {
+      const f = file(n, 'edge');
+      f.buckets[at] = { ...f.buckets[at]!, projectPath: 'p'.repeat(path) };
+      return f;
+    };
+
+    it('sends a one-bucket request of exactly MAX_REQUEST_BYTES', () => {
+      const f = withPath(1, 0, pathFor(MAX_REQUEST_BYTES, 1, 0));
+      const chunks = chunkFiles([f], 500, { wire });
+      expect(chunks).toHaveLength(1);
+      expect(exact(chunks[0]!)).toBe(MAX_REQUEST_BYTES);
+    });
+
+    it('throws one byte over it, before sending anything', () => {
+      const f = withPath(1, 0, pathFor(MAX_REQUEST_BYTES, 1, 0) + 1);
+      expect(() => chunkFiles([f], 500, { wire })).toThrow(/needs a 900001-byte request, over the 900000-byte request budget/);
+    });
+
+    it('gives an exactly-fitting bucket mid-file a request of its own, measured at its real seg', () => {
+      const f = withPath(3, 1, pathFor(MAX_REQUEST_BYTES, 3, 1));
+      const chunks = chunkFiles([f, file(1, 'after')], 500, { wire });
+      expect(shape(chunks)).toEqual([['edge:1@0/3'], ['edge:1@1/3'], ['edge:1@2/3', 'after:1']]);
+      expect(exact(chunks[1]!)).toBe(MAX_REQUEST_BYTES);
+      for (const c of chunks) expect(exact(c)).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+    });
   });
 
   it('never puts two segments of one file in a request, and keeps every limit (R34, R35)', () => {
@@ -751,7 +784,7 @@ describe('chunkFiles', () => {
         source: 'claude' as const,
         buckets: Array.from({ length: rand(20) }, (_, i) => bucket(i, rand(900))),
       }));
-      const chunks = chunkFiles(files, chunkSize, maxBytes);
+      const chunks = chunkFiles(files, chunkSize, { maxBytes });
       for (const c of chunks) {
         expect(new Set(c.map((s) => s.file.fileKey)).size).toBe(c.length);
         expect(c.reduce((n, s) => n + Math.max(1, s.buckets.length), 0)).toBeLessThanOrEqual(chunkSize);

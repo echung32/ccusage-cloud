@@ -150,6 +150,49 @@ describe('POST /ingest/usage: auth & validation', () => {
     expect(res.status).toBe(413);
   });
 
+  /** A POST whose body streams `bytes` in chunks of `chunk` bytes, with no Content-Length. */
+  function streamed(token: string, bytes: Uint8Array, chunk = 64 * 1024) {
+    let offset = 0;
+    const pulled = { bytes: 0 };
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= bytes.length) return controller.close();
+        const part = bytes.subarray(offset, offset + chunk);
+        offset += part.length;
+        pulled.bytes = offset;
+        controller.enqueue(part);
+      },
+    });
+    const req = new Request('https://example.com/ingest/usage', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body,
+    });
+    expect(req.headers.get('content-length')).toBeNull();
+    return { send: () => SELF.fetch(req), pulled };
+  }
+
+  it('413s on a streamed body over 1.5 MB without Content-Length, without reading it all (R35)', async () => {
+    const { token } = await seedDevice(env);
+    const total = 16 * 1024 * 1024;
+    const { send, pulled } = streamed(token, new Uint8Array(total).fill(0x20));
+    const res = await send();
+    expect(res.status).toBe(413);
+    // Answered once past the cap, with most of the upload never pulled from the client.
+    expect(pulled.bytes).toBeLessThan(total / 4);
+  });
+
+  it('stores a streamed body under 1.5 MB without Content-Length (R35)', async () => {
+    const { token, userId, deviceId } = await seedDevice(env);
+    const key = fileKey();
+    const json = JSON.stringify({ files: [entry({ fileKey: key, buckets: hours(300, 0, { projectPath: 'p'.repeat(4000) }) })] });
+    const bytes = new TextEncoder().encode(json);
+    expect(bytes.length).toBeGreaterThan(1_200_000);
+    const res = await streamed(token, bytes).send();
+    expect(res.status).toBe(200);
+    expect(await rowsOf(userId, deviceId, key)).toHaveLength(300);
+  });
+
   it('stores a valid body of 1.4 MB (R35)', async () => {
     const { token, userId, deviceId } = await seedDevice(env);
     const key = fileKey();
