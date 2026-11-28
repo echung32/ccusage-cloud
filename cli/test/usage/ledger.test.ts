@@ -544,13 +544,16 @@ describe('Ledger', () => {
   });
 
   it('I1: an OpenCode fork cutoff persists, live and compacted', () => {
+    // Native, as the scan stores it: the ledger rebuilds paths with join, so a POSIX literal
+    // would come back with backslashes on Windows.
+    const DB_PATH = join('/o', 'opencode.db');
     const l = new Ledger();
     l.useRedactMode(false);
     const fork = { boundary: '{"type":"through","messageID":"msg_p1"}', cutoff: 1 };
     const read = (id: string, mtimeMs: number) =>
       l.replaceFile(id, {
         source: 'opencode',
-        path: '/o/opencode.db',
+        path: DB_PATH,
         records: [rec({ source: 'opencode', sessionId: id, tokens: { output: 3 } })],
         cursor: { ...CURSOR, mtimeMs },
         opencodeFork: fork,
@@ -569,7 +572,7 @@ describe('Ledger', () => {
     const back = Ledger.load(path);
     for (const id of l.fileIds()) expect(back.file(id)).toEqual(l.file(id));
     // A read without one clears it.
-    back.replaceFile('opencode:ses_live', { source: 'opencode', path: '/o/opencode.db', records: [], cursor: CURSOR });
+    back.replaceFile('opencode:ses_live', { source: 'opencode', path: DB_PATH, records: [], cursor: CURSOR });
     expect(back.file('opencode:ses_live')!.opencodeFork).toBeUndefined();
   });
 
