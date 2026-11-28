@@ -318,6 +318,26 @@ describe('opening', () => {
     }
   });
 
+  it('C1: reads one snapshot, so a commit between listing and reading changes nothing', () => {
+    createV2Db(dbPath, basicSessions, basicMessages);
+    const db = openOpenCodeDb(dbPath, sqlite);
+    try {
+      const before = db.sessions();
+      const other = openWritable(dbPath);
+      try {
+        other.prepare('DELETE FROM session_message WHERE session_id = ?').run('ses_a');
+        other.prepare('DELETE FROM session_v2 WHERE id = ?').run('ses_a');
+      } finally {
+        other.close();
+      }
+      expect(db.records('ses_a')).toHaveLength(2);
+      expect(db.sessions()).toEqual(before);
+    } finally {
+      db.close();
+    }
+    expect(sessions().map((s) => s.id)).toEqual(['ses_b']);
+  });
+
   it('throws for a file that is not a database', () => {
     writeFileSync(dbPath, 'not a database');
     expect(() => openOpenCodeDb(dbPath, sqlite)).toThrow();

@@ -120,6 +120,9 @@ Usage page next to Claude and Codex, from all three OSes (Windows to a lesser ex
   every OS. File: `opencode.db`, else the first `opencode-*.db` in sorted order. Missing → no
   OpenCode usage, no error.
 - **Opening:** `node:sqlite` `DatabaseSync(path, { readOnly: true })`, closed in `finally`.
+  A scan's queries (listing, signatures, rows) all run in one read transaction (`BEGIN` … `ROLLBACK`),
+  so they see one snapshot: a session deleted mid-scan is still read whole this scan and dropped
+  by the next, never uploaded as an empty replacement (final review C1).
   Available unflagged in our minimum Node (22.15); its ExperimentalWarning is suppressed for that
   one import. A locked/busy/corrupt database skips OpenCode for this scan with one log line
   (entries keep their state, nothing is dropped).

@@ -17,7 +17,15 @@ import { COLD_MS, fileKeyOf, Ledger } from '../src/usage/ledger';
 import { piFileId, scanAll } from '../src/usage/scan';
 import type { DirtyFile } from '../src/usage/ledger';
 import type { SqliteModule } from '../src/usage/opencode';
-import { addOpenCodeReply, createOldDb, deleteOpenCodeSession, oldAssistant, openWritable, writeOpenCodeDb } from './opencode-fixture';
+import {
+  addOpenCodeReply,
+  createOldDb,
+  deleteOpenCodeSession,
+  interceptSqlite,
+  oldAssistant,
+  openWritable,
+  writeOpenCodeDb,
+} from './opencode-fixture';
 import {
   canonical,
   logEnv,
@@ -862,6 +870,35 @@ describe('syncUsage', () => {
       expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
       expect(rec.server.totalTokens()).toBe(0);
       expect(opencodeIds()).toEqual(['opencode:ses_a']);
+    });
+
+    it('C1: a session deleted mid-scan keeps its uploaded rows', async () => {
+      const db = writeOpenCodeDb(home, SESSIONS);
+      const rec = recordingFetch();
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(rec.server.totalTokens()).toBe(33);
+      // ses_b changes, so this scan reads its rows; just before that, another connection deletes it.
+      const w = openWritable(db);
+      w.prepare('UPDATE session_v2 SET time_updated = time_updated + 1 WHERE id = ?').run('ses_b');
+      w.close();
+      let deleted = false;
+      const sqlite = interceptSqlite((sql) => {
+        if (deleted || !sql.startsWith('SELECT data')) return;
+        deleted = true;
+        deleteOpenCodeSession(db, 'ses_b');
+      });
+      await syncUsage(cfg, withScan(rec.fetchFn, { sqlite }));
+      expect(deleted).toBe(true);
+      // This scan saw ses_b as it was when the scan began.
+      expect(opencodeIds()).toEqual(['opencode:ses_a', 'opencode:ses_b']);
+      expect(rec.server.rowsOf(B)).toMatchObject([{ input: 1, output: 10 }]);
+      expect(rec.server.totalTokens()).toBe(33);
+      // The next scan finds it gone: dropped, its server rows kept.
+      await syncUsage(cfg, opts(rec.fetchFn));
+      expect(opencodeIds()).toEqual(['opencode:ses_a']);
+      expect(rec.server.totalTokens()).toBe(33);
+      expect(await syncUsage(cfg, opts(rec.fetchFn))).toMatchObject({ uploaded: 0, filesRead: 0 });
+      expect(rec.server.totalTokens()).toBe(33);
     });
 
     it('Review Focus 1: a corrupt database is skipped with one log line; its entries stay and Claude still syncs', async () => {

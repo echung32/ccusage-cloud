@@ -10,6 +10,7 @@ type Statement = { all(...params: SqlValue[]): unknown[] };
 /** The part of node:sqlite's `DatabaseSync` this module uses. */
 export interface SqliteDb {
   prepare(sql: string): Statement;
+  exec(sql: string): void;
   close(): void;
 }
 
@@ -42,9 +43,15 @@ export interface OpenCodeSession {
   signature: FileCursor;
 }
 
+/**
+ * One read of OpenCode's database. Every query between opening and `close()` runs in one read
+ * transaction, so they all see the snapshot its first query fixed (WAL): a commit made meanwhile,
+ * like a deleted session, shows up only in the next one.
+ */
 export interface OpenCodeDb {
   sessions(): OpenCodeSession[];
   records(sessionId: string): UsageRecord[];
+  /** Ends the read transaction and closes the connection. */
   close(): void;
 }
 
@@ -259,7 +266,19 @@ function openOld(db: SqliteDb, tables: Set<string>): Omit<OpenCodeDb, 'close'> {
 /** Throws if the file can't be opened or has neither known layout. */
 export function openOpenCodeDb(path: string, sqlite: SqliteModule): OpenCodeDb {
   const db = new sqlite.DatabaseSync(path, { readOnly: true });
+  const close = () => {
+    try {
+      // A read transaction has nothing to commit.
+      db.exec('ROLLBACK');
+    } catch {
+      // None was open (BEGIN failed); closing ends any that was.
+    } finally {
+      db.close();
+    }
+  };
   try {
+    // Deferred: the first SELECT (the table listing below) fixes the snapshot.
+    db.exec('BEGIN');
     const tables = new Set(
       rows(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")).map((r) => String(r['name'])),
     );
@@ -267,9 +286,9 @@ export function openOpenCodeDb(path: string, sqlite: SqliteModule): OpenCodeDb {
     if (tables.has('session_message')) reader = openV2(db);
     else if (tables.has('message')) reader = openOld(db, tables);
     else throw new Error(`${path}: neither known OpenCode layout (no session_message or message table)`);
-    return { ...reader, close: () => db.close() };
+    return { ...reader, close };
   } catch (err) {
-    db.close();
+    close();
     throw err;
   }
 }

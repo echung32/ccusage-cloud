@@ -1126,6 +1126,9 @@ describe('scanAll: OpenCode', () => {
             },
           };
         }
+        exec(sql: string) {
+          this.db.exec(sql);
+        }
         close() {
           calls.closed++;
           this.db.close();

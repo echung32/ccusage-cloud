@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { loadSqlite, type SqliteDb, type SqliteModule } from '../src/usage/opencode.js';
 
 /** node:sqlite, loaded at runtime so vitest never resolves it (as the CLI does). */
 function sqlite(): typeof import('node:sqlite') {
@@ -225,4 +226,37 @@ export function deleteOpenCodeSession(path: string, sessionId: string): void {
   } finally {
     db.close();
   }
+}
+
+/**
+ * The real node:sqlite, calling `before(sql)` just before each of the reader's queries runs, so a
+ * test can commit from another connection mid-scan.
+ */
+export function interceptSqlite(before: (sql: string) => void): SqliteModule {
+  const loaded = loadSqlite();
+  if (!loaded) throw new Error('node:sqlite is unavailable on this Node');
+  const real = loaded;
+  return {
+    DatabaseSync: class {
+      private readonly db: SqliteDb;
+      constructor(path: string, o: { readOnly: boolean }) {
+        this.db = new real.DatabaseSync(path, o);
+      }
+      prepare(sql: string) {
+        const stmt = this.db.prepare(sql);
+        return {
+          all: (...params: Array<string | number | null>) => {
+            before(sql);
+            return stmt.all(...params);
+          },
+        };
+      }
+      exec(sql: string) {
+        this.db.exec(sql);
+      }
+      close() {
+        this.db.close();
+      }
+    },
+  };
 }

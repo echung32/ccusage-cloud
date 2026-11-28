@@ -414,7 +414,7 @@ export function scanAll(ledger: Ledger, opts: ScanOptions): ScanResult {
       : []),
   ];
   // OpenCode never goes through readLines: its changed sessions are read from the database first,
-  // and its sessions are discovered only if every read succeeded.
+  // all from one snapshot (C1), and its sessions are discovered only if every read succeeded.
   const oc = sources.has('opencode') ? openOpenCode(pass) : null;
   let staged: Prepared[] = [];
   try {
