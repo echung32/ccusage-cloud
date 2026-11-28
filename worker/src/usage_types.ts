@@ -3,7 +3,7 @@
 export type Resolution = 'hour' | 'day';
 
 export interface UsageQuery {
-  /** ISO UTC; absent means unbounded. */
+  /** UTC `YYYY-MM-DDTHH:MM:SS.sssZ` (the route normalizes it), inclusive; absent means unbounded. */
   from?: string;
   to?: string;
   resolution: Resolution;

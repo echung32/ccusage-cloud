@@ -2,16 +2,16 @@ import { lookupRate, priceGroup, type GroupTokens, type RateTable, type Speed } 
 import type { UsageQuery, UsageResponse, UsageTotals } from './usage_types';
 
 /*
- * `GET /api/usage` (spec §4–§6). One `db.batch` with a fixed set of statements (six, or five at
- * hour resolution); everything else happens in TS.
+ * `GET /api/usage` (spec §4–§6). One `db.batch` with a fixed set of statements (seven at day
+ * resolution, six at hour); everything else happens in TS.
  *
  * - New data is `usage_hourly`, counted only at its file's current rev (R31). It is aggregated in
  *   SQL and each group priced here with `priceGroup`. Groups also split by context-tier class (how
  *   many of the table's tier thresholds the bucket's average prompt exceeds), so each bucket bills
  *   at its own tier and every breakdown sums to the same total.
- * - Legacy data is unsuperseded `sessions` rows, one row per `model_breakdowns` entry (or the
- *   session columns as model '(unknown)'). It keeps ccusage's stored cost, split by type in the
- *   proportions of the list price, all at standard speed.
+ * - Legacy data is unsuperseded `sessions` rows, one row per object entry of `model_breakdowns`
+ *   (or, with none, the session columns as model '(unknown)'). It keeps ccusage's stored cost,
+ *   split by type in the proportions of the list price, all at standard speed.
  * - The day series adds, per (device, source, UTC day), how far `usage_daily` exceeds the new
  *   data's whole-day total, separately for tokens and cost.
  */
@@ -53,7 +53,10 @@ function newRows(b: Binds, userId: string, q: UsageQuery, range: NewRange): stri
     WHERE ${where.join(' AND ')}`;
 }
 
-/** The unsuperseded legacy sessions in range, as a condition over alias `s`. */
+/**
+ * The unsuperseded legacy sessions in range, as a condition over alias `s`. The bounds are the
+ * route's normalized `YYYY-MM-DDTHH:MM:SS.sssZ`, the form ccusage stores, so text order is time order.
+ */
 function legacyWhere(b: Binds, userId: string, q: UsageQuery): string {
   const where = [`s.user_id = ${b.add(userId)}`, 's.superseded_at IS NULL'];
   if (q.from !== undefined) where.push(`s.last_activity >= ${b.add(q.from)}`);
@@ -62,10 +65,19 @@ function legacyWhere(b: Binds, userId: string, q: UsageQuery): string {
   return where.join(' AND ');
 }
 
-const BREAKDOWNS = `CASE WHEN json_valid(s.model_breakdowns) AND json_type(s.model_breakdowns) = 'array'
-  THEN s.model_breakdowns ELSE '[]' END`;
+// Nested CASE, which SQLite evaluates lazily, so json_type never sees invalid JSON.
+const BREAKDOWNS = `CASE WHEN NOT json_valid(s.model_breakdowns) THEN '[]'
+  WHEN json_type(s.model_breakdowns) = 'array' THEN s.model_breakdowns ELSE '[]' END`;
 
-/** One row per model breakdown of each legacy session, or one '(unknown)' row without any. */
+// Only object entries are expanded: json_each yields a string element (`["unknown"]`) as bare
+// text, which json_extract (or json_type) parses as JSON and fails the whole request with
+// "malformed JSON". json_each's own `type` column needs no parse.
+const OBJECT_ENTRY = `je.type = 'object'`;
+
+/**
+ * One row per object breakdown entry of each legacy session, or one '(unknown)' row from the
+ * session columns when it has no such entry.
+ */
 function legacyRows(where: string): string {
   const field = (name: string) => `COALESCE(json_extract(je.value, '$.${name}'), 0)`;
   return `legacy AS (
@@ -75,12 +87,12 @@ function legacyRows(where: string): string {
            ${field('cacheCreationTokens')} AS cache_write, ${field('outputTokens')} AS output,
            ${field('cost')} AS cost
     FROM sessions s, json_each(${BREAKDOWNS}) je
-    WHERE ${where}
+    WHERE ${where} AND ${OBJECT_ENTRY}
     UNION ALL
     SELECT s.device_id, s.source, s.session_id, s.project_path, '(unknown)',
            s.input_tokens, s.cache_read_tokens, s.cache_creation_tokens, s.output_tokens, s.total_cost
     FROM sessions s
-    WHERE ${where} AND json_array_length(${BREAKDOWNS}) = 0
+    WHERE ${where} AND NOT EXISTS (SELECT 1 FROM json_each(${BREAKDOWNS}) je WHERE ${OBJECT_ENTRY})
   )`;
 }
 
@@ -91,8 +103,10 @@ function tierClass(b: Binds, thresholds: number[]): string {
     WHERE h.input + h.cache_read + h.cache_write_5m + h.cache_write_1h > t.value * MAX(1, h.requests))`;
 }
 
+// Requests sum as MAX(1, requests), the denominator `tierClass` uses per bucket, so a group's
+// average prompt stays within its buckets' tier class even when some record zero requests.
 const NEW_SUMS = `SUM(h.input) AS input, SUM(h.cache_read) AS cacheRead, SUM(h.cache_write_5m) AS cacheWrite5m,
-  SUM(h.cache_write_1h) AS cacheWrite1h, SUM(h.output) AS output, SUM(h.requests) AS requests, NULL AS cost`;
+  SUM(h.cache_write_1h) AS cacheWrite1h, SUM(h.output) AS output, SUM(MAX(1, h.requests)) AS requests, NULL AS cost`;
 
 const LEGACY_SUMS = `SUM(input) AS input, SUM(cache_read) AS cacheRead, SUM(cache_write) AS cacheWrite5m,
   0 AS cacheWrite1h, SUM(output) AS output, 0 AS requests, SUM(cost) AS cost`;
@@ -251,20 +265,25 @@ export async function usageQuery(db: D1Database, rates: RateTable, userId: strin
     prepare(db, (b) => breakdown(b, userId, q, thresholds, 'h.project_path', 'project_path')),
     // 2. By device.
     prepare(db, (b) => breakdown(b, userId, q, thresholds, 'h.device_id', 'device_id')),
-    // 3. Distinct sessions, new and legacy, overall and per source, project and device.
+    // 3. Sessions: distinct new identities plus distinct unsuperseded legacy ones, each input
+    //    deduplicated on its own and then added (a superseded legacy session is already excluded),
+    //    overall and per source, device and project.
     prepare(db, (b) => {
       const where = legacyWhere(b, userId, q);
-      return `WITH ids AS (
-          SELECT h.device_id, h.source, h.session_id, h.project_path ${newRows(b, userId, q, 'hour')}
-          UNION
-          SELECT s.device_id, s.source, s.session_id, s.project_path FROM sessions s WHERE ${where}
+      return `WITH nw AS (
+          SELECT DISTINCT h.device_id, h.source, h.session_id, h.project_path ${newRows(b, userId, q, 'hour')}
         ),
-        sess AS (SELECT DISTINCT device_id, source, session_id FROM ids)
+        lg AS (SELECT DISTINCT s.device_id, s.source, s.session_id, s.project_path FROM sessions s WHERE ${where}),
+        sess AS (
+          SELECT DISTINCT device_id, source, session_id FROM nw
+          UNION ALL
+          SELECT DISTINCT device_id, source, session_id FROM lg
+        ),
+        proj AS (SELECT * FROM nw UNION ALL SELECT * FROM lg)
         SELECT 'total' AS kind, '' AS key, COUNT(*) AS n FROM sess
         UNION ALL SELECT 'source', source, COUNT(*) FROM sess GROUP BY source
         UNION ALL SELECT 'device', device_id, COUNT(*) FROM sess GROUP BY device_id
-        UNION ALL SELECT 'project', project_path, COUNT(*)
-          FROM (SELECT DISTINCT device_id, source, session_id, project_path FROM ids) GROUP BY project_path`;
+        UNION ALL SELECT 'project', project_path, COUNT(*) FROM proj GROUP BY project_path`;
     }),
     // 4. Device labels.
     prepare(db, (b) => `SELECT id, label FROM devices WHERE user_id = ${b.add(userId)}`),

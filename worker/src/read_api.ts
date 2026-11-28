@@ -54,12 +54,35 @@ readApiRoutes.get("/api/sessions", async (c) => {
   return c.json(page);
 });
 
-// UTC ISO: a date, or a date and time ending in Z. Range filters compare these as strings.
+// UTC ISO: a date, or a date and time ending in Z.
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z)?$/;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A range bound as `YYYY-MM-DDTHH:MM:SS.sssZ`, the form every filter compares as text; null if
+ * invalid. A date alone is the start of that UTC day for `from` and its last millisecond for `to`.
+ */
+function normalizeBound(s: string, edge: "from" | "to"): string | null {
+  if (!ISO_UTC.test(s)) return null;
+  const dateOnly = s.length === 10;
+  const ms = Date.parse(dateOnly ? `${s}T00:00:00.000Z` : s);
+  // Rejects out-of-range fields, including a day that would roll into the next month.
+  if (Number.isNaN(ms) || new Date(ms).toISOString().slice(0, 10) !== s.slice(0, 10)) return null;
+  return new Date(dateOnly && edge === "to" ? ms + DAY_MS - 1 : ms).toISOString();
+}
+
+const Bound = (edge: "from" | "to") =>
+  v.optional(
+    v.pipe(
+      v.string(),
+      v.transform((s) => normalizeBound(s, edge)),
+      v.string(),
+    ),
+  );
 
 const UsageQuerySchema = v.object({
-  from: v.optional(v.pipe(v.string(), v.regex(ISO_UTC))),
-  to: v.optional(v.pipe(v.string(), v.regex(ISO_UTC))),
+  from: Bound("from"),
+  to: Bound("to"),
   resolution: v.optional(v.picklist(["hour", "day"]), "day"),
   tzOffset: v.optional(
     v.pipe(

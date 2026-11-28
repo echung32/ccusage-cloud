@@ -100,6 +100,16 @@ function q(over: Partial<UsageQuery> = {}): UsageQuery {
   return { resolution: 'day', tzOffset: 0, devices: [], sources: [], ...over };
 }
 
+/** Stores the price-table row; give each test its own `fetchedAt`, the loader's cache key. */
+async function storeTable(json: string, fetchedAt: number) {
+  await env.DB.prepare(
+    `INSERT INTO price_table (id, json, fetched_at, attempted_at) VALUES (1, ?1, ?2, ?2)
+     ON CONFLICT (id) DO UPDATE SET json = ?1, fetched_at = ?2`,
+  )
+    .bind(json, fetchedAt)
+    .run();
+}
+
 function seriesCost(r: UsageResponse, period: string): number {
   return r.series.filter((s) => s.period === period).reduce((a, s) => a + s.costUsd, 0);
 }
@@ -182,6 +192,19 @@ describe('usageQuery: new data', () => {
     expect(r.projects[0]!.costUsd).toBeCloseTo(3.5, 9);
   });
 
+  it('prices zero-request buckets at the tier their own class gives', async () => {
+    // Two 150k-prompt buckets recording 0 and 1 requests: each is below gpt-5.5's 272k tier
+    // ($0.75 each). Summing raw requests would give the group 300k over one request: the tier.
+    const { userId, deviceId } = await owner();
+    await seedBucket(userId, deviceId, { source: 'codex', model: 'gpt-5.5', hour: '2026-09-10T01', input: 150_000, requests: 0 });
+    await seedBucket(userId, deviceId, { source: 'codex', model: 'gpt-5.5', hour: '2026-09-10T02', input: 150_000, requests: 1 });
+    const r = await usageQuery(env.DB, rates, userId, q({ resolution: 'hour' }));
+    const series = r.series.reduce((a, s) => a + s.costUsd, 0);
+    expect(r.series).toHaveLength(2);
+    expect(series).toBeCloseTo(1.5, 9);
+    expect(r.totals.costUsd).toBeCloseTo(series, 9);
+  });
+
   it('excludes a stale older-rev row of a file', async () => {
     const { userId, deviceId } = await owner();
     await seedBucket(userId, deviceId, { rev: 1, hour: '2026-09-10T01', output: 7 * M }, 2);
@@ -249,12 +272,53 @@ describe('usageQuery: legacy', () => {
     expect(r.providers).toEqual([{ source: 'claude', sessions: 2, tokens: 124_000 + 150, costUsd: expect.closeTo(5.1, 9) }]);
   });
 
-  it('a legacy session uploaded again is counted once', async () => {
+  it('adds an unsuperseded legacy session to the new one, as its tokens and cost are', async () => {
+    // Not superseded, so both inputs count in full: two sessions, beside both inputs' cost.
     const { userId, deviceId } = await owner();
-    await seedSession(env, { userId, deviceId, sessionId: 'S1', totalCost: 3 });
-    await seedBucket(userId, deviceId, { sessionId: 'S1', hour: '2026-06-20T00', output: 1 });
+    await seedSession(env, { userId, deviceId, sessionId: 'S1', totalCost: 3, projectPath: '/w/app' });
+    await seedBucket(userId, deviceId, { sessionId: 'S1', hour: '2026-06-20T00', output: 40_000, projectPath: '/w/app' });
+    const r = await usageQuery(env.DB, rates, userId, q());
+    expect(r.totals.costUsd).toBeCloseTo(4, 9);
+    expect(r.totals.sessions).toBe(2);
+    expect(r.providers[0]!.sessions).toBe(2);
+    expect(r.projects).toEqual([{ projectPath: '/w/app', sessions: 2, tokens: 40_150, costUsd: expect.closeTo(4, 9) }]);
+    expect(r.devices[0]!.sessions).toBe(2);
+  });
+
+  it('counts a legacy session once across its project rows', async () => {
+    const { userId, deviceId } = await owner();
+    await seedSession(env, { userId, deviceId, sessionId: 'W', projectPath: '/work/main' });
+    await seedSession(env, { userId, deviceId, sessionId: 'W', projectPath: '/work/feat' });
     const r = await usageQuery(env.DB, rates, userId, q());
     expect(r.totals.sessions).toBe(1);
+    expect(r.providers[0]!.sessions).toBe(1);
+    expect(r.projects.map((p) => p.sessions)).toEqual([1, 1]);
+  });
+
+  it('falls back to the session columns when no breakdown entry is an object', async () => {
+    const { userId, deviceId } = await owner();
+    await seedSession(env, { userId, deviceId, inputTokens: 10, outputTokens: 5, totalCost: 2, modelBreakdowns: ['unknown'] });
+    await seedSession(env, {
+      userId,
+      deviceId,
+      totalCost: 3,
+      modelBreakdowns: [7, { modelName: 'claude-opus-4-8', inputTokens: 100, outputTokens: 50, cost: 3 }],
+    });
+    for (const [id, breakdowns] of [
+      ['bad-json', '{not json'],
+      ['object', '{"modelName":"claude-opus-4-8"}'],
+    ]) {
+      await seedSession(env, { userId, deviceId, sessionId: id, inputTokens: 1, outputTokens: 0, totalCost: 0.5 });
+      await env.DB.prepare('UPDATE sessions SET model_breakdowns = ? WHERE user_id = ? AND session_id = ?')
+        .bind(breakdowns, userId, id)
+        .run();
+    }
+    const r = await usageQuery(env.DB, rates, userId, q());
+    expect(r.models).toEqual([
+      { model: 'claude-opus-4-8', source: 'claude', tokens: 150, costUsd: 3 },
+      { model: '(unknown)', source: 'claude', tokens: 17, costUsd: 3 },
+    ]);
+    expect(r.totals.costUsd).toBeCloseTo(6, 9);
   });
 
   it('keeps the stored cost, split by list-price type and all standard speed', async () => {
@@ -443,15 +507,6 @@ describe('loadRateTable cache', () => {
     return { db, sql };
   }
 
-  async function storeTable(json: string, fetchedAt: number) {
-    await env.DB.prepare(
-      `INSERT INTO price_table (id, json, fetched_at, attempted_at) VALUES (1, ?1, ?2, ?2)
-       ON CONFLICT (id) DO UPDATE SET json = ?1, fetched_at = ?2`,
-    )
-      .bind(json, fetchedAt)
-      .run();
-  }
-
   it('re-reads the json only when fetched_at changes', async () => {
     const fetchedAt = 1_700_000_000_000 + next();
     await storeTable(serializeRateTable(rates), fetchedAt);
@@ -471,15 +526,6 @@ describe('GET /api/usage', () => {
   async function asViewer(userId: string, path: string) {
     const token = await mintToken({ sub: userId });
     return SELF.fetch(`https://example.com${path}`, { headers: { authorization: `Bearer ${token}` } });
-  }
-
-  async function storeTable(json: string, fetchedAt: number) {
-    await env.DB.prepare(
-      `INSERT INTO price_table (id, json, fetched_at, attempted_at) VALUES (1, ?1, ?2, ?2)
-       ON CONFLICT (id) DO UPDATE SET json = ?1, fetched_at = ?2`,
-    )
-      .bind(json, fetchedAt)
-      .run();
   }
 
   it('401s unauthenticated', async () => {
@@ -540,9 +586,51 @@ describe('GET /api/usage', () => {
     expect(((await res.json()) as UsageResponse).resolution).toBe('hour');
   });
 
+  it('normalizes a datetime bound, so a later millisecond is outside it', async () => {
+    const { userId, deviceId } = await owner();
+    await seedSession(env, { userId, deviceId, totalCost: 1, lastActivity: '2026-11-28T11:59:59.999Z' });
+    await seedSession(env, { userId, deviceId, totalCost: 2, lastActivity: '2026-11-28T12:00:00.000Z' });
+    await seedSession(env, { userId, deviceId, totalCost: 4, lastActivity: '2026-11-28T12:00:00.500Z' });
+    const res = await asViewer(userId, '/api/usage?to=2026-11-28T12:00:00Z');
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as UsageResponse).totals.costUsd).toBeCloseTo(3, 9);
+  });
+
+  it('reads a date-only bound as that whole UTC day', async () => {
+    await storeTable(serializeRateTable(rates), 1_730_000_000_000 + next());
+    const { userId, deviceId } = await owner();
+    await seedBucket(userId, deviceId, { hour: '2026-11-27T23', output: 1_000 });
+    await seedBucket(userId, deviceId, { hour: '2026-11-28T00', output: 40_000 });
+    await seedBucket(userId, deviceId, { hour: '2026-11-28T23', output: 40_000 });
+    await seedBucket(userId, deviceId, { hour: '2026-11-29T00', output: 1_000 });
+    await seedSession(env, { userId, deviceId, totalCost: 3, lastActivity: '2026-11-28T23:30:00.000Z' });
+    await seedSession(env, { userId, deviceId, totalCost: 100, lastActivity: '2026-11-29T00:00:00.000Z' });
+    await seedDaily(userId, deviceId, '2026-11-28', 1_000_000, 50);
+    await seedDaily(userId, deviceId, '2026-11-27', 1_000_000, 70);
+    const res = await asViewer(userId, '/api/usage?from=2026-11-28&to=2026-11-28');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as UsageResponse;
+    // New: both 40k buckets ($1 each). Legacy: the 23:30 session (50 output, $3).
+    expect(body.totals.output).toBe(80_000 + 50);
+    expect(body.totals.costUsd).toBeCloseTo(2 + 3, 9);
+    // The day's legacy $50 exceeds its new $2, so the chart shows $50 for it, and nothing else.
+    expect(body.series.map((s) => s.period)).toEqual(['2026-11-28']);
+    expect(seriesCost(body, '2026-11-28')).toBeCloseTo(50, 9);
+  });
+
   it('400s on bad parameters', async () => {
     const { userId } = await owner();
-    for (const qs of ['resolution=week', 'tzOffset=841', 'tzOffset=-841', 'tzOffset=1.5', 'tzOffset=abc', 'from=yesterday']) {
+    for (const qs of [
+      'resolution=week',
+      'tzOffset=841',
+      'tzOffset=-841',
+      'tzOffset=1.5',
+      'tzOffset=abc',
+      'from=yesterday',
+      'to=2026-02-30',
+      'from=2026-11-28T25:00:00Z',
+      'to=2026-11-28T12:00:00%2B10:00',
+    ]) {
       expect((await asViewer(userId, `/api/usage?${qs}`)).status, qs).toBe(400);
     }
   });
