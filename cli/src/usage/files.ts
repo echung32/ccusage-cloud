@@ -33,7 +33,8 @@ export function piRoots(env: NodeJS.ProcessEnv = process.env, home = homedir()):
 /**
  * OpenCode's database: in the first non-blank `OPENCODE_DATA_DIR` entry, else
  * `$XDG_DATA_HOME/opencode` when that is absolute, else `~/.local/share/opencode`. The file is
- * `opencode.db`, else the first `opencode-*.db` in sorted order; null when there is none.
+ * `opencode.db`, else the first `opencode-*.db` in sorted order; null when there is none or the
+ * directory is missing. Throws when the directory exists but can't be listed.
  */
 export function opencodeDbPath(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | null {
   const configured = env.OPENCODE_DATA_DIR?.split(',')
@@ -46,8 +47,11 @@ export function opencodeDbPath(env: NodeJS.ProcessEnv = process.env, home = home
   let names: string[];
   try {
     names = readdirSync(dir);
-  } catch {
-    return null;
+  } catch (err) {
+    // A missing directory holds no database; any other error (e.g. EACCES) reaches the caller.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw err;
   }
   const other = names.filter((n) => n.startsWith('opencode-') && n.endsWith('.db')).sort()[0];
   return other === undefined ? null : join(dir, other);

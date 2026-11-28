@@ -52,10 +52,20 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 const rows = (stmt: Statement, ...params: SqlValue[]): Row[] => stmt.all(...params) as Row[];
 
-/** `count` rows, newest change `mtimeMs`, highest seq `maxSeq`, fork cutoff `cutoff`. */
-function signature(count: number, mtimeMs: number, maxSeq: number | null, cutoff: number | null): FileCursor {
+/**
+ * `count` rows, newest change `mtimeMs`, highest seq `maxSeq`, fork cutoff `cutoff`; the old
+ * layout adds `dataLength`, the total length of its rows' `data`.
+ */
+function signature(
+  count: number,
+  mtimeMs: number,
+  maxSeq: number | null,
+  cutoff: number | null,
+  dataLength?: number,
+): FileCursor {
+  const extra = dataLength === undefined ? '' : `:${dataLength}`;
   const head = createHash('sha256')
-    .update(`${count}:${mtimeMs}:${maxSeq ?? ''}:${cutoff ?? ''}`)
+    .update(`${count}:${mtimeMs}:${maxSeq ?? ''}:${cutoff ?? ''}${extra}`)
     .digest('hex')
     .slice(0, 16);
   return { size: count, mtimeMs, offset: 0, head };
@@ -66,7 +76,7 @@ interface RowContext {
   sessionId: string;
   /** The session's directory ('' if unknown). */
   cwd: string;
-  /** The row's `time_created`, used when `data.time.created` is missing. */
+  /** The row's `time_created`, used when `data.time.created` is missing (v2 only; old: null). */
   timeCreated: number | null;
 }
 
@@ -201,10 +211,12 @@ function openOld(db: SqliteDb, tables: Set<string>): Omit<OpenCodeDb, 'close'> {
       : 'COALESCE(time_updated, time_created)'
     : created;
   const listSessions = db.prepare(
-    `SELECT session_id AS id, COUNT(*) AS n, MAX(${changed}) AS t FROM message
+    // An in-place token update may change no time column (none exists without time_updated), so
+    // the rows' total data length is part of the signature too.
+    `SELECT session_id AS id, COUNT(*) AS n, MAX(${changed}) AS t, SUM(LENGTH(data)) AS len FROM message
      WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY session_id`,
   );
-  const messages = db.prepare(`SELECT data, ${created} AS time_created FROM message WHERE session_id = ? ORDER BY ${created}, id`);
+  const messages = db.prepare(`SELECT data FROM message WHERE session_id = ? ORDER BY ${created}, id`);
   const hasDirectory = tables.has('session') && columns('session').has('directory');
   const listDirs = hasDirectory ? db.prepare('SELECT id, directory FROM session') : null;
   const getDir = hasDirectory ? db.prepare('SELECT directory FROM session WHERE id = ?') : null;
@@ -216,13 +228,15 @@ function openOld(db: SqliteDb, tables: Set<string>): Omit<OpenCodeDb, 'close'> {
         const id = str(s['id']);
         if (id === null) return [];
         // No seq in this layout: every message counts, with no fork cutoff.
-        return [{ id, cwd: dirs.get(id) ?? '', signature: signature(num(s['n']) ?? 0, num(s['t']) ?? 0, null, null) }];
+        const sig = signature(num(s['n']) ?? 0, num(s['t']) ?? 0, null, null, num(s['len']) ?? 0);
+        return [{ id, cwd: dirs.get(id) ?? '', signature: sig }];
       });
     },
     records(sessionId) {
       const cwd = (getDir ? str(rows(getDir, sessionId)[0]?.['directory']) : null) ?? '';
       return rows(messages, sessionId).flatMap((r) => {
-        const rec = parseRow(r['data'], { layout: 'old', sessionId, cwd, timeCreated: num(r['time_created']) });
+        // Old records take their time from `data.time.created` only.
+        const rec = parseRow(r['data'], { layout: 'old', sessionId, cwd, timeCreated: null });
         return rec ? [rec] : [];
       });
     },

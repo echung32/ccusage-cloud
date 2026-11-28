@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -265,6 +265,27 @@ describe('old layout', () => {
     expect(sig('ses_a')?.mtimeMs).toBe(T0 + 5);
     expect(records('ses_a')).toHaveLength(2);
   });
+
+  it('changes the signature when a row is updated in place without time_updated', () => {
+    createOldDb(dbPath, oldRows, { withTimeUpdated: false });
+    const before = sig('ses_a');
+    const db = openWritable(dbPath);
+    db.prepare('UPDATE message SET data = ? WHERE id = ?').run(
+      JSON.stringify(oldAssistant({ cwd: '/w/a', model: 'gpt-y', created: T0 + 4, tokens: { input: 123456, output: 2 } })),
+      'm3',
+    );
+    db.close();
+    const after = sig('ses_a');
+    expect(after?.head).not.toBe(before?.head);
+    expect(records('ses_a')[1]?.tokens.input).toBe(123456);
+  });
+
+  it('skips an assistant message without data.time.created', () => {
+    const data = oldAssistant({ cwd: '/w/a', tokens: TOKENS }) as Record<string, unknown>;
+    createOldDb(dbPath, [{ id: 'm1', sessionId: 'ses_a', timeCreated: T0, timeUpdated: T0, data: { ...data, time: {} } }]);
+    expect(records('ses_a')).toEqual([]);
+    expect(sig('ses_a')).toMatchObject({ size: 1, mtimeMs: T0 });
+  });
 });
 
 describe('opening', () => {
@@ -348,9 +369,25 @@ describe('opencodeDbPath', () => {
     expect(opencodeDbPath({ OPENCODE_DATA_DIR: empty }, home())).toBeNull();
   });
 
-  it('returns null when the directory is missing', () => {
+  it('returns null when the directory is missing or not a directory', () => {
     expect(opencodeDbPath({}, home())).toBeNull();
+    const file = join(dir, 'file');
+    writeFileSync(file, '');
+    expect(opencodeDbPath({ OPENCODE_DATA_DIR: file }, home())).toBeNull();
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'throws when the directory exists but cannot be listed',
+    () => {
+      mkdirSync(defaultDir(), { recursive: true });
+      chmodSync(defaultDir(), 0o000);
+      try {
+        expect(() => opencodeDbPath({}, home())).toThrow(/EACCES/);
+      } finally {
+        chmodSync(defaultDir(), 0o755);
+      }
+    },
+  );
 
   it('finds the first opencode-*.db when opencode.db is absent', () => {
     touch(join(defaultDir(), 'opencode-zeta.db'));
